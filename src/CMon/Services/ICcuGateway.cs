@@ -7,7 +7,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using CMon.Models.Ccu;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
 using Newtonsoft.Json;
 
 namespace CMon.Services
@@ -43,15 +42,25 @@ namespace CMon.Services
 
 	public class CcuGateway : ICcuGateway
 	{
+		public const string HttpClientName = "ccu";
+
 		private readonly ILogger<CcuGateway> _logger;
-		private readonly AppOptions _settings;
 		private readonly IHttpClientFactory _httpClientFactory;
 
-		public CcuGateway(ILogger<CcuGateway> logger, IOptions<AppOptions> settings, IHttpClientFactory httpClientFactory)
+		public CcuGateway(ILogger<CcuGateway> logger, IHttpClientFactory httpClientFactory)
 		{
 			_logger = logger;
-			_settings = settings.Value;
 			_httpClientFactory = httpClientFactory;
+		}
+
+		public static void ConfigureHttpClient(HttpClient client, AppOptions settings)
+		{
+			var timeoutSeconds = settings.HttpTimeoutSeconds <= 0
+				? 30
+				: Math.Min(settings.HttpTimeoutSeconds, 86400);
+
+			client.BaseAddress = new Uri(settings.BaseUrl);
+			client.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
 		}
 
 		public async Task<IndexInitialResult> GetIndexInitial(Auth auth, CancellationToken cancellationToken = default)
@@ -125,65 +134,40 @@ namespace CMon.Services
 			if (auth.Username == null) throw new ArgumentNullException(nameof(auth.Username));
 			if (auth.Password == null) throw new ArgumentNullException(nameof(auth.Password));
 
-			try
+			using (var client = _httpClientFactory.CreateClient(HttpClientName))
 			{
-				using (var client = _httpClientFactory.CreateClient())
+				_logger.LogDebug("{auth} - requesting {url}", auth.DebuggerDisplay,url);
+
+				var authStr = $"{auth.Username}@{auth.Imei}:{auth.Password}";
+				var authBase64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(authStr));
+
+				client.DefaultRequestHeaders.Add("Authorization", "Basic " + authBase64);
+
+				var stopwatch = new Stopwatch();
+				stopwatch.Start();
+
+				var response = await client.GetAsync(url, cancellationToken);
+
+				TResult result;
+
+				if (response.StatusCode == HttpStatusCode.OK)
 				{
-					_logger.LogDebug("{auth} - requesting {url}", auth.DebuggerDisplay,url);
+					_logger.LogDebug("{auth} - request {type} completed with code {statusCode}, elapsed {elapsed}",
+						auth.DebuggerDisplay, typeof(TResult).Name, response.StatusCode, stopwatch.Elapsed);
 
-					var authStr = $"{auth.Username}@{auth.Imei}:{auth.Password}";
-					var authBase64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(authStr));
+					var content = await response.Content.ReadAsStringAsync(cancellationToken);
+					result = JsonConvert.DeserializeObject<TResult>(content);
 
-					client.BaseAddress = new Uri(_settings.BaseUrl);
-					client.DefaultRequestHeaders.Add("Authorization", "Basic " + authBase64);
-
-					var stopwatch = new Stopwatch();
-					stopwatch.Start();
-					
-					var response = await client.GetAsync(url, cancellationToken);
-
-					TResult result;
-
-					if (response.StatusCode == HttpStatusCode.OK)
-					{
-						_logger.LogDebug("{auth} - request {type} completed with code {statusCode}, elapsed {elapsed}",
-							auth.DebuggerDisplay, typeof(TResult).Name, response.StatusCode, stopwatch.Elapsed);
-
-						var content = await response.Content.ReadAsStringAsync(cancellationToken);
-
-						try
-						{
-							result = JsonConvert.DeserializeObject<TResult>(content);
-
-							result.Status ??= new Status { Code = StatusCode.Ok };
-						}
-						catch (Exception ex)
-						{
-							_logger.LogError(ex, "{auth} - failed to deserialize {type} content: \n {content}",
-								auth.DebuggerDisplay, typeof(TResult).Name, content);
-
-							throw;
-						}
-					}
-					else
-					{
-						_logger.LogInformation(
-							"{auth} - request {type} failed with code {statusCode}, elapsed {elapsed}",
-							auth.DebuggerDisplay, typeof(TResult).Name, response.StatusCode, stopwatch.Elapsed);
-
-						result = new TResult();
-					}
-
-					result.HttpStatusCode = response.StatusCode;
-
-					return result;
+					result.Status ??= new Status { Code = StatusCode.Ok };
 				}
-			}
-			catch (Exception ex)
-			{
-				_logger.LogError(ex, "{auth} - failed to load {type} from {url}", auth.DebuggerDisplay, typeof(TResult).Name, url);
+				else
+				{
+					result = new TResult();
+				}
 
-				throw;
+				result.HttpStatusCode = response.StatusCode;
+
+				return result;
 			}
 		}
 

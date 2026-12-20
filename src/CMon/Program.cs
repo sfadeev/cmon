@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Prometheus.Client.AspNetCore;
 using Prometheus.Client.DependencyInjection;
 using Serilog;
@@ -40,12 +41,17 @@ namespace CMon
                         .ReadFrom.Services(services));
 
                 builder.Services
-                    .AddHttpClient()
+                    .AddHttpClient(CcuGateway.HttpClientName, (services, client) =>
+                    {
+                        CcuGateway.ConfigureHttpClient(client, services.GetRequiredService<IOptions<AppOptions>>().Value);
+                    });
+                builder.Services
                     .AddMemoryCache()
                     .Configure<AppOptions>(builder.Configuration.GetSection("Ccu"))
                     .AddHostedService<PollingWorker>()
                     .AddTransient<ICcuGateway, CcuGateway>()
                     .AddTransient<IDevicePoller, DefaultDevicePoller>()
+                    .AddSingleton<CcuEventLogger>()
                     .AddMetricFactory();
 
                 var app = builder.Build();

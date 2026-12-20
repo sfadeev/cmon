@@ -5,6 +5,10 @@ namespace CMon
         public int CacheMinutes { get; set; } = 60;
         
         public int PollSeconds { get; set; } = 15;
+
+        public int MaxPollIntervalSeconds { get; set; } = 120;
+
+        public int HttpTimeoutSeconds { get; set; } = 30;
         
         public string BaseUrl { get; set; } = "https://ccu.su/data.cgx";
         
