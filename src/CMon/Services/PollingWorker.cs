@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
@@ -21,6 +22,12 @@ namespace CMon.Services
         private const string RecoveryMessageTemplate =
             "CCU API availability restored: state changed from {PreviousState} to {State}; failure duration {FailureDurationSeconds} s, failed cycles {FailedCycles}, last endpoint {LastEndpoint}, last failure reason {LastFailureReason}, last error {LastErrorMessage}, HTTP status {LastHttpStatusCode}, CCU status {LastCcuStatusCode}";
 
+        private const string ProfilesFailureMessageTemplate =
+            "CCU profiles initialization request failed: endpoint {Endpoint}, failure reason {FailureReason}, consecutive failures {ConsecutiveFailures}, HTTP status {HttpStatusCode}, CCU status {CcuStatusCode}, status description {StatusDescription}";
+
+        private const string ProfilesRecoveryMessageTemplate =
+            "CCU profiles initialization recovered: endpoint {Endpoint}, failed attempts {FailedAttempts}, failure duration {FailureDurationSeconds} s";
+
         private static readonly double[] RequestDurationBuckets =
         {
             0.25, 0.5, 1, 2, 5, 10, 20, 30, 45, 60, 120
@@ -39,6 +46,7 @@ namespace CMon.Services
         private readonly ILogger<PollingWorker> _logger;
         private readonly IServiceProvider _serviceProvider;
         private readonly TimeSpan _basePollInterval;
+        private readonly TimeSpan _partialPollInterval;
         private readonly TimeSpan _maxPollInterval;
 
         private readonly IMetricFamily<IGauge> _connectionStateMetric;
@@ -46,6 +54,7 @@ namespace CMon.Services
         private readonly IMetricFamily<ICounter> _requestFailuresMetric;
         private readonly IMetricFamily<IGauge> _lastSuccessTimestampMetric;
         private readonly IGauge _lastFullSuccessTimestampMetric;
+        private readonly IGauge _lastPollCycleCompletedTimestampMetric;
         private readonly IMetricFamily<IHistogram> _requestDurationMetric;
         private readonly IGauge _consecutiveFailuresMetric;
         private readonly IGauge _pollIntervalMetric;
@@ -53,9 +62,13 @@ namespace CMon.Services
         private ConnectionState? _connectionState;
         private int _consecutiveFailures;
         private int _consecutiveFullFailures;
+        private int _backoffFailures;
         private TimeSpan _pollInterval;
         private DateTimeOffset? _notOnlineSince;
         private PollRequestResult _lastFailure;
+        private bool _profileFailureActive;
+        private int _profileFailures;
+        private DateTimeOffset? _profileFailureSince;
 
         public PollingWorker(
             ILogger<PollingWorker> logger,
@@ -69,6 +82,8 @@ namespace CMon.Services
             var maxSeconds = Math.Clamp(settings.Value.MaxPollIntervalSeconds, baseSeconds, MaxIntervalSeconds);
             _basePollInterval = TimeSpan.FromSeconds(baseSeconds);
             _maxPollInterval = TimeSpan.FromSeconds(maxSeconds);
+            _partialPollInterval = TimeSpan.FromSeconds(
+                Math.Min(_basePollInterval.TotalSeconds * 2, _maxPollInterval.TotalSeconds));
             _pollInterval = _basePollInterval;
 
             _connectionStateMetric = metricFactory.CreateGauge(
@@ -90,6 +105,9 @@ namespace CMon.Services
             _lastFullSuccessTimestampMetric = metricFactory.CreateGauge(
                 "ccu_last_full_success_timestamp_seconds",
                 "Unix timestamp of the last fully successful CCU API polling cycle.");
+            _lastPollCycleCompletedTimestampMetric = metricFactory.CreateGauge(
+                "ccu_last_poll_cycle_completed_timestamp_seconds",
+                "Unix timestamp of the last completed CCU API polling cycle, including failed cycles.");
             _requestDurationMetric = metricFactory.CreateHistogram(
                 "ccu_request_duration_seconds",
                 "CCU API request duration in seconds.",
@@ -133,30 +151,54 @@ namespace CMon.Services
             while (cancellationToken.IsCancellationRequested == false)
             {
                 var stopwatch = Stopwatch.StartNew();
-                PollResult result;
-                TimeSpan delay;
+                PollResult result = null;
+                var logFailure = true;
+                var delay = TimeSpan.Zero;
 
                 try
                 {
-                    var poller = _serviceProvider.GetRequiredService<IDevicePoller>();
-                    result = await poller.Poll(cancellationToken);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
+                    try
+                    {
+                        var poller = _serviceProvider.GetRequiredService<IDevicePoller>();
+                        result = await poller.Poll(cancellationToken);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Unexpected error during CCU API polling cycle.");
+                        result = PollResult.Unexpected(ex);
+                        logFailure = false;
+                    }
+
                     stopwatch.Stop();
-                    _logger.LogError(ex, "Unexpected error during CCU API polling cycle.");
-                    result = PollResult.Unexpected(ex);
-                    delay = ProcessPollResult(result, stopwatch.Elapsed, DateTimeOffset.UtcNow, logFailure: false);
-                    await DelayAfterCycleAsync(delay, cancellationToken);
-                    continue;
+
+                    try
+                    {
+                        delay = ProcessPollResult(result, stopwatch.Elapsed, DateTimeOffset.UtcNow, logFailure);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Unexpected error while processing CCU API polling result.");
+                        delay = _partialPollInterval;
+                    }
+
+                    if (result != null && result.Outcome == PollOutcome.Cancelled)
+                    {
+                        break;
+                    }
+                }
+                finally
+                {
+                    _lastPollCycleCompletedTimestampMetric.Set(ToUnixSeconds(DateTimeOffset.UtcNow));
                 }
 
-                stopwatch.Stop();
-                delay = ProcessPollResult(result, stopwatch.Elapsed, DateTimeOffset.UtcNow);
                 await DelayAfterCycleAsync(delay, cancellationToken);
             }
 
@@ -197,6 +239,17 @@ namespace CMon.Services
             bool logFailure = true)
         {
             RecordRequestMetrics(result, now);
+            LogAuxiliaryResults(result, now);
+
+            if (result.Outcome == PollOutcome.Cancelled)
+            {
+                return TimeSpan.Zero;
+            }
+
+            var allExecutedRequestsSucceeded = result.Outcome == PollOutcome.Success
+                && AllRequestsSucceeded(result.AuxiliaryRequests);
+            var anyExecutedRequestSucceeded = HasAnySuccessfulRequest(result.Requests)
+                || HasAnySuccessfulRequest(result.AuxiliaryRequests);
 
             if (result.Outcome == PollOutcome.Success)
             {
@@ -209,11 +262,16 @@ namespace CMon.Services
 
                 _consecutiveFailures = 0;
                 _consecutiveFullFailures = 0;
+                _backoffFailures = 0;
                 _pollInterval = _basePollInterval;
                 _connectionState = ConnectionState.Online;
                 _notOnlineSince = null;
                 _lastFailure = null;
-                _lastFullSuccessTimestampMetric.Set(ToUnixSeconds(now));
+
+                if (allExecutedRequestsSucceeded)
+                {
+                    _lastFullSuccessTimestampMetric.Set(ToUnixSeconds(now));
+                }
 
                 if (previousState is ConnectionState.Degraded or ConnectionState.Unavailable)
                 {
@@ -236,7 +294,9 @@ namespace CMon.Services
                         ConnectionState.Online.ToString());
                 }
 
-                _pollCyclesMetric.WithLabels("success").Inc();
+                _pollCyclesMetric
+                    .WithLabels(allExecutedRequestsSucceeded ? "success" : "partial")
+                    .Inc();
                 UpdateStateMetrics(ConnectionState.Online);
 
                 var successDelay = _basePollInterval - elapsed;
@@ -258,7 +318,17 @@ namespace CMon.Services
                 _consecutiveFullFailures++;
             }
 
-            _pollInterval = CalculateBackoffInterval(_consecutiveFailures);
+            if (partial)
+            {
+                _backoffFailures = 0;
+                _pollInterval = _partialPollInterval;
+            }
+            else
+            {
+                _backoffFailures++;
+                _pollInterval = CalculateBackoffInterval(_backoffFailures);
+            }
+
             _lastFailure = failedRequest ?? _lastFailure;
             if (_notOnlineSince == null)
             {
@@ -267,7 +337,7 @@ namespace CMon.Services
 
             ConnectionState nextState;
 
-            if (hasSuccessfulResponse)
+            if (partial || hasSuccessfulResponse)
             {
                 nextState = ConnectionState.Degraded;
             }
@@ -355,15 +425,36 @@ namespace CMon.Services
                 }
             }
 
-            _pollCyclesMetric.WithLabels(partial ? "partial" : "failure").Inc();
+            _pollCyclesMetric
+                .WithLabels(ToCycleResultLabel(allExecutedRequestsSucceeded, anyExecutedRequestSucceeded))
+                .Inc();
             UpdateStateMetrics(nextState);
+
+            if (partial)
+            {
+                var partialDelay = _partialPollInterval - elapsed;
+                return partialDelay > TimeSpan.Zero ? partialDelay : TimeSpan.Zero;
+            }
 
             return _pollInterval;
         }
 
         private void RecordRequestMetrics(PollResult result, DateTimeOffset now)
         {
-            foreach (var request in result.Requests)
+            RecordRequestMetrics(result.Requests, now);
+            RecordRequestMetrics(result.AuxiliaryRequests, now);
+        }
+
+        private void RecordRequestMetrics(
+            IReadOnlyList<PollRequestResult> requests,
+            DateTimeOffset now)
+        {
+            if (requests == null)
+            {
+                return;
+            }
+
+            foreach (var request in requests)
             {
                 var endpoint = request.Endpoint.ToString();
                 var resultLabel = request.Success ? "success" : "failure";
@@ -382,6 +473,93 @@ namespace CMon.Services
                     _requestFailuresMetric
                         .WithLabels(endpoint, ToFailureReasonLabel(request.FailureReason))
                         .Inc();
+                }
+            }
+        }
+
+        private void LogAuxiliaryResults(PollResult result, DateTimeOffset now)
+        {
+            var auxiliaryRequests = result.AuxiliaryRequests;
+
+            if (auxiliaryRequests == null)
+            {
+                return;
+            }
+
+            foreach (var request in auxiliaryRequests)
+            {
+                if (request.Endpoint != CcuEndpoint.ProfilesInitial)
+                {
+                    continue;
+                }
+
+                if (request.Success)
+                {
+                    if (_profileFailureActive)
+                    {
+                        var failureDurationSeconds = _profileFailureSince.HasValue
+                            ? Math.Max(0d, (now - _profileFailureSince.Value).TotalSeconds)
+                            : 0d;
+
+                        _logger.LogInformation(
+                            ProfilesRecoveryMessageTemplate,
+                            request.Endpoint.ToString(),
+                            _profileFailures,
+                            failureDurationSeconds);
+
+                        _profileFailureActive = false;
+                        _profileFailures = 0;
+                        _profileFailureSince = null;
+                    }
+                }
+                else
+                {
+                    _profileFailures++;
+
+                    if (!_profileFailureActive)
+                    {
+                        _profileFailureActive = true;
+                        _profileFailureSince = now;
+                    }
+
+                    var expectedFailure = IsExpectedFailure(request);
+
+                    if (_profileFailures == 1)
+                    {
+                        _logger.LogWarning(
+                            request.Exception,
+                            ProfilesFailureMessageTemplate,
+                            request.Endpoint.ToString(),
+                            request.FailureReason?.ToString(),
+                            _profileFailures,
+                            request.HttpStatusCode?.ToString(),
+                            request.CcuStatusCode?.ToString(),
+                            request.StatusDescription);
+                    }
+                    else if (!expectedFailure)
+                    {
+                        _logger.LogError(
+                            request.Exception,
+                            ProfilesFailureMessageTemplate,
+                            request.Endpoint.ToString(),
+                            request.FailureReason?.ToString(),
+                            _profileFailures,
+                            request.HttpStatusCode?.ToString(),
+                            request.CcuStatusCode?.ToString(),
+                            request.StatusDescription);
+                    }
+                    else
+                    {
+                        _logger.LogDebug(
+                            request.Exception,
+                            ProfilesFailureMessageTemplate,
+                            request.Endpoint.ToString(),
+                            request.FailureReason?.ToString(),
+                            _profileFailures,
+                            request.HttpStatusCode?.ToString(),
+                            request.CcuStatusCode?.ToString(),
+                            request.StatusDescription);
+                    }
                 }
             }
         }
@@ -410,6 +588,52 @@ namespace CMon.Services
             }
 
             return TimeSpan.FromSeconds(seconds);
+        }
+
+        private static bool AllRequestsSucceeded(IReadOnlyList<PollRequestResult> requests)
+        {
+            if (requests == null)
+            {
+                return true;
+            }
+
+            for (var i = 0; i < requests.Count; i++)
+            {
+                if (!requests[i].Success)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool HasAnySuccessfulRequest(IReadOnlyList<PollRequestResult> requests)
+        {
+            if (requests == null)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < requests.Count; i++)
+            {
+                if (requests[i].Success)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static string ToCycleResultLabel(bool allSucceeded, bool anySucceeded)
+        {
+            if (allSucceeded)
+            {
+                return "success";
+            }
+
+            return anySucceeded ? "partial" : "failure";
         }
 
         private static bool IsExpectedFailure(PollRequestResult failedRequest)

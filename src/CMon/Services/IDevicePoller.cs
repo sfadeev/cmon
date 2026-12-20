@@ -24,6 +24,9 @@ namespace CMon.Services
 
     public class DefaultDevicePoller : IDevicePoller
     {
+        public const string ProfilesInitialCacheKey = nameof(ProfilesInitial);
+        public const string ProfilesInitialNextAttemptCacheKey = nameof(ProfilesInitial) + ".NextAttempt";
+
         private readonly ILogger<DefaultDevicePoller> _logger;
         private readonly IMemoryCache _memoryCache;
         private readonly ICcuGateway _gateway;
@@ -56,89 +59,98 @@ namespace CMon.Services
                 Password = _settings.Password
             };
 
-            var requests = new List<PollRequestResult>();
+            var mainRequests = new List<PollRequestResult>();
+            var auxiliaryRequests = new List<PollRequestResult>();
+            var initial = _memoryCache.Get<ProfilesInitialResult>(ProfilesInitialCacheKey);
 
-            var initial = _memoryCache.Get<ProfilesInitialResult>(nameof(ProfilesInitial));
-
-            if (initial == null)
+            try
             {
-                var profilesExecution = await ExecuteRequestAsync(
-                    CcuEndpoint.ProfilesInitial,
-                    ct => _gateway.GetProfilesInitial(auth, ct),
+                var stateAndEventsExecution = await ExecuteRequestAsync(
+                    CcuEndpoint.StateAndEvents,
+                    ct => _gateway.GetStateAndEvents(auth, ct),
                     cancellationToken);
 
-                requests.Add(profilesExecution.Result);
+                mainRequests.Add(stateAndEventsExecution.Result);
 
-                if (!profilesExecution.Result.Success)
+                if (!stateAndEventsExecution.Result.Success)
                 {
-                    return PollResult.Failed(requests);
+                    return PollResult.Failed(mainRequests, auxiliaryRequests);
                 }
 
-                initial = profilesExecution.Value;
-                _memoryCache.Set(
-                    nameof(ProfilesInitial),
-                    initial,
-                    new MemoryCacheEntryOptions
+                try
+                {
+                    ApplyStateAndEvents(stateAndEventsExecution.Value, initial);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    return PollResult.Cancelled(mainRequests, auxiliaryRequests);
+                }
+                catch (Exception ex)
+                {
+                    mainRequests[mainRequests.Count - 1] = ToProcessingFailure(stateAndEventsExecution.Result, ex);
+
+                    return PollResult.Failed(mainRequests, auxiliaryRequests);
+                }
+
+                var controlPollExecution = await ExecuteRequestAsync(
+                    CcuEndpoint.ControlPoll,
+                    ct => _gateway.GetControlPoll(auth, ct),
+                    cancellationToken);
+
+                mainRequests.Add(controlPollExecution.Result);
+                var controlPollSucceeded = controlPollExecution.Result.Success;
+
+                if (controlPollSucceeded)
+                {
+                    try
                     {
-                        AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(_settings.CacheMinutes)
-                    });
+                        ApplyControlPoll(controlPollExecution.Value);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        return PollResult.Cancelled(mainRequests, auxiliaryRequests);
+                    }
+                    catch (Exception ex)
+                    {
+                        mainRequests[mainRequests.Count - 1] = ToProcessingFailure(controlPollExecution.Result, ex);
+                        controlPollSucceeded = false;
+                    }
+                }
+
+                if (!_memoryCache.TryGetValue(ProfilesInitialNextAttemptCacheKey, out _))
+                {
+                    var profilesExecution = await ExecuteRequestAsync(
+                        CcuEndpoint.ProfilesInitial,
+                        ct => _gateway.GetProfilesInitial(auth, ct),
+                        cancellationToken);
+
+                    auxiliaryRequests.Add(profilesExecution.Result);
+
+                    if (profilesExecution.Result.Success)
+                    {
+                        _memoryCache.Set(ProfilesInitialCacheKey, profilesExecution.Value);
+                        _memoryCache.Set(
+                            ProfilesInitialNextAttemptCacheKey,
+                            true,
+                            TimeSpan.FromMinutes(Math.Max(1, _settings.CacheMinutes)));
+                    }
+                    else
+                    {
+                        _memoryCache.Set(
+                            ProfilesInitialNextAttemptCacheKey,
+                            true,
+                            TimeSpan.FromSeconds(Math.Max(1, _settings.ProfileRetrySeconds)));
+                    }
+                }
+
+                return controlPollSucceeded
+                    ? PollResult.Success(mainRequests, auxiliaryRequests)
+                    : PollResult.Partial(mainRequests, auxiliaryRequests);
             }
-
-            var controlPollExecution = await ExecuteRequestAsync(
-                CcuEndpoint.ControlPoll,
-                ct => _gateway.GetControlPoll(auth, ct),
-                cancellationToken);
-
-            requests.Add(controlPollExecution.Result);
-
-            if (!controlPollExecution.Result.Success)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                return HasSuccessfulRequest(requests)
-                    ? PollResult.Partial(requests)
-                    : PollResult.Failed(requests);
+                return PollResult.Cancelled(mainRequests, auxiliaryRequests);
             }
-
-            var controlPoll = controlPollExecution.Value;
-
-            try
-            {
-                ApplyControlPoll(controlPoll);
-            }
-            catch (Exception ex)
-            {
-                requests[requests.Count - 1] = ToProcessingFailure(controlPollExecution.Result, ex);
-
-                return HasSuccessfulRequest(requests)
-                    ? PollResult.Partial(requests)
-                    : PollResult.Failed(requests);
-            }
-
-            var stateAndEventsExecution = await ExecuteRequestAsync(
-                CcuEndpoint.StateAndEvents,
-                ct => _gateway.GetStateAndEvents(auth, ct),
-                cancellationToken);
-
-            requests.Add(stateAndEventsExecution.Result);
-
-            if (!stateAndEventsExecution.Result.Success)
-            {
-                return PollResult.Partial(requests);
-            }
-
-            var stateAndEvents = stateAndEventsExecution.Value;
-
-            try
-            {
-                ApplyStateAndEvents(stateAndEvents, initial);
-            }
-            catch (Exception ex)
-            {
-                requests[requests.Count - 1] = ToProcessingFailure(stateAndEventsExecution.Result, ex);
-
-                return PollResult.Partial(requests);
-            }
-
-            return PollResult.Success(requests);
         }
 
         private void ApplyControlPoll(ControlPollResult controlPoll)
@@ -178,13 +190,17 @@ namespace CMon.Services
                 _metricFactory.CreateGauge("ccu_battery_charge", string.Empty).Set(stateAndEvents.Battery.Charge ?? 0);
                 _metricFactory.CreateGauge("ccu_battery_state", string.Empty).Set((int)stateAndEvents.Battery.State);
                 
+                var inputSchema = initial?.InputsSchema;
+                var profileInputs = initial?.ProfilesInitial?.Inputs;
+
                 for (var i = 0; i < stateAndEvents.Inputs.Length; i++)
                 {
                     var input = stateAndEvents.Inputs[i];
                     
                     var num = i + 1;
-                    var name = initial?.InputsSchema?[i];
-                    var type = initial?.ProfilesInitial?.Inputs[i].InputType ?? InputType.Rtd03;
+                    var name = inputSchema != null && i < inputSchema.Length ? inputSchema[i] : null;
+                    var profileInput = profileInputs != null && i < profileInputs.Length ? profileInputs[i] : null;
+                    var type = profileInput != null ? (InputType?)profileInput.InputType : null;
                     
                     ConvertInputDiscrete(type, input.Voltage, out decimal voltage, out var temp);
 
@@ -208,31 +224,24 @@ namespace CMon.Services
                     {
                         _metricFactory.CreateGauge($"ccu_in{num}_temp", name).Set((double)temp);
                     }
+                    else
+                    {
+                        _metricFactory.Release($"ccu_in{num}_temp");
+                    }
                 }
+
+                var outputSchema = initial?.OutputsSchema;
 
                 for (var i = 0; i < stateAndEvents.Outputs.Length; i++)
                 {
                     var output = stateAndEvents.Outputs[i];
                     
                     var num = i + 1;
-                    var name = initial?.OutputsSchema?[i];
+                    var name = outputSchema != null && i < outputSchema.Length ? outputSchema[i] : null;
                     
                     _metricFactory.CreateGauge($"ccu_out{num}_active", name).Set(output);
                 }
             }
-        }
-
-        private static bool HasSuccessfulRequest(IReadOnlyList<PollRequestResult> requests)
-        {
-            for (var i = 0; i < requests.Count; i++)
-            {
-                if (requests[i].Success)
-                {
-                    return true;
-                }
-            }
-
-            return false;
         }
 
         private static PollRequestResult ToProcessingFailure(PollRequestResult result, Exception exception)
@@ -387,7 +396,7 @@ namespace CMon.Services
             return PollFailureReason.Unexpected;
         }
         
-        private static void ConvertInputDiscrete(InputType inputType, long discrete, out decimal voltage, out decimal? temp)
+        private static void ConvertInputDiscrete(InputType? inputType, long discrete, out decimal voltage, out decimal? temp)
         {
             const decimal maxRangeVal = 4095;
             

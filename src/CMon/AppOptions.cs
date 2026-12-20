@@ -6,9 +6,11 @@ namespace CMon
         
         public int PollSeconds { get; set; } = 15;
 
-        public int MaxPollIntervalSeconds { get; set; } = 120;
+        public int MaxPollIntervalSeconds { get; set; } = 60;
 
         public int HttpTimeoutSeconds { get; set; } = 30;
+
+        public int ProfileRetrySeconds { get; set; } = 120;
         
         public string BaseUrl { get; set; } = "https://ccu.su/data.cgx";
         

@@ -16,7 +16,8 @@ namespace CMon.Services
     {
         Success,
         Partial,
-        Failed
+        Failed,
+        Cancelled
     }
 
     public enum PollFailureReason
@@ -65,6 +66,8 @@ namespace CMon.Services
 
         public IReadOnlyList<PollRequestResult> Requests { get; init; } = Array.Empty<PollRequestResult>();
 
+        public IReadOnlyList<PollRequestResult> AuxiliaryRequests { get; init; } = Array.Empty<PollRequestResult>();
+
         public Exception Exception { get; init; }
 
         public bool HasSuccessfulResponse
@@ -99,24 +102,57 @@ namespace CMon.Services
             }
         }
 
-        public static PollResult Success(IReadOnlyList<PollRequestResult> requests)
+        public static PollResult Success(
+            IReadOnlyList<PollRequestResult> requests,
+            IReadOnlyList<PollRequestResult> auxiliaryRequests = null)
         {
-            return new PollResult { Outcome = PollOutcome.Success, Requests = requests };
+            return new PollResult
+            {
+                Outcome = PollOutcome.Success,
+                Requests = requests,
+                AuxiliaryRequests = auxiliaryRequests ?? Array.Empty<PollRequestResult>()
+            };
         }
 
-        public static PollResult Partial(IReadOnlyList<PollRequestResult> requests)
+        public static PollResult Partial(
+            IReadOnlyList<PollRequestResult> requests,
+            IReadOnlyList<PollRequestResult> auxiliaryRequests = null)
         {
-            return new PollResult { Outcome = PollOutcome.Partial, Requests = requests };
+            return new PollResult
+            {
+                Outcome = PollOutcome.Partial,
+                Requests = requests,
+                AuxiliaryRequests = auxiliaryRequests ?? Array.Empty<PollRequestResult>()
+            };
         }
 
-        public static PollResult Failed(IReadOnlyList<PollRequestResult> requests)
+        public static PollResult Failed(
+            IReadOnlyList<PollRequestResult> requests,
+            IReadOnlyList<PollRequestResult> auxiliaryRequests = null)
         {
-            return new PollResult { Outcome = PollOutcome.Failed, Requests = requests };
+            return new PollResult
+            {
+                Outcome = PollOutcome.Failed,
+                Requests = requests,
+                AuxiliaryRequests = auxiliaryRequests ?? Array.Empty<PollRequestResult>()
+            };
         }
 
         public static PollResult Unexpected(Exception exception)
         {
             return new PollResult { Outcome = PollOutcome.Failed, Exception = exception };
+        }
+
+        public static PollResult Cancelled(
+            IReadOnlyList<PollRequestResult> requests,
+            IReadOnlyList<PollRequestResult> auxiliaryRequests = null)
+        {
+            return new PollResult
+            {
+                Outcome = PollOutcome.Cancelled,
+                Requests = requests,
+                AuxiliaryRequests = auxiliaryRequests ?? Array.Empty<PollRequestResult>()
+            };
         }
     }
 }

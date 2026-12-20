@@ -23,8 +23,9 @@ namespace CMon.Tests.Services
             var options = new AppOptions();
 
             Assert.That(options.PollSeconds, Is.EqualTo(15));
-            Assert.That(options.MaxPollIntervalSeconds, Is.EqualTo(120));
+            Assert.That(options.MaxPollIntervalSeconds, Is.EqualTo(60));
             Assert.That(options.HttpTimeoutSeconds, Is.EqualTo(30));
+            Assert.That(options.ProfileRetrySeconds, Is.EqualTo(120));
         }
 
         [Test]
@@ -46,7 +47,7 @@ namespace CMon.Tests.Services
                 context.Logger.Entries.Any(x => x.Level >= LogLevel.Information),
                 Is.False);
 
-            var (samples, _) = await MetricsTestHelper.CollectAsync(context.Registry);
+            var (samples, types) = await MetricsTestHelper.CollectAsync(context.Registry);
             Assert.That(samples.FindByMetric("ccu_connection_state", ("state", "online"))?.Value, Is.EqualTo(1));
             Assert.That(samples.FindByMetric("ccu_connection_state", ("state", "degraded"))?.Value, Is.EqualTo(0));
             Assert.That(samples.FindByMetric("ccu_connection_state", ("state", "unavailable"))?.Value, Is.EqualTo(0));
@@ -55,12 +56,10 @@ namespace CMon.Tests.Services
             Assert.That(samples.FindByMetric("ccu_consecutive_failures")?.Value, Is.EqualTo(0));
             Assert.That(samples.FindByMetric("ccu_last_full_success_timestamp_seconds")?.Value, Is.EqualTo(1700000000));
             Assert.That(
-                samples.FindByMetric("ccu_last_success_timestamp_seconds", ("endpoint", "ControlPoll"))?.Value,
-                Is.EqualTo(1700000000));
-            Assert.That(
                 samples.FindByMetric("ccu_last_success_timestamp_seconds", ("endpoint", "StateAndEvents"))?.Value,
                 Is.EqualTo(1700000000));
             Assert.That(samples.FindByMetric("ccu_request_failures_total"), Is.Null);
+            Assert.That(types.ContainsKey("ccu_last_poll_cycle_completed_timestamp_seconds"), Is.True);
         }
 
         [Test]
@@ -69,18 +68,24 @@ namespace CMon.Tests.Services
             var context = CreateWorker();
             var now = DateTimeOffset.FromUnixTimeSeconds(1700000000);
 
-            context.Worker.ProcessPollResult(
+            var delay = context.Worker.ProcessPollResult(
                 FailureResult(PollFailureReason.Timeout, new TaskCanceledException("timeout")),
                 TimeSpan.FromSeconds(31),
                 now);
 
+            Assert.That(context.Worker.CurrentConnectionState, Is.EqualTo(ConnectionState.Degraded));
+            Assert.That(context.Worker.ConsecutiveFailures, Is.EqualTo(1));
+            Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(30)));
+            Assert.That(delay, Is.EqualTo(TimeSpan.FromSeconds(30)));
+
             var (samples, types) = await MetricsTestHelper.CollectAsync(context.Registry);
 
             Assert.That(samples.FindByMetric("ccu_connection_state", ("state", "degraded"))?.Value, Is.EqualTo(1));
-            Assert.That(samples.FindByMetric("ccu_connection_state", ("state", "online"))?.Value, Is.EqualTo(0));
-            Assert.That(samples.FindByMetric("ccu_poll_cycles_total", ("result", "failure"))?.Value, Is.EqualTo(1));
             Assert.That(
-                samples.FindByMetric("ccu_request_failures_total", ("endpoint", "ControlPoll"), ("reason", "timeout"))?.Value,
+                samples.FindByMetric("ccu_poll_cycles_total", ("result", "failure"))?.Value,
+                Is.EqualTo(1));
+            Assert.That(
+                samples.FindByMetric("ccu_request_failures_total", ("endpoint", "StateAndEvents"), ("reason", "timeout"))?.Value,
                 Is.EqualTo(1));
             Assert.That(samples.FindByMetric("ccu_consecutive_failures")?.Value, Is.EqualTo(1));
             Assert.That(samples.FindByMetric("ccu_poll_interval_seconds")?.Value, Is.EqualTo(30));
@@ -92,6 +97,7 @@ namespace CMon.Tests.Services
             Assert.That(types["ccu_request_duration_seconds"], Is.EqualTo(MetricType.Histogram));
             Assert.That(types["ccu_consecutive_failures"], Is.EqualTo(MetricType.Gauge));
             Assert.That(types["ccu_poll_interval_seconds"], Is.EqualTo(MetricType.Gauge));
+            Assert.That(types["ccu_last_poll_cycle_completed_timestamp_seconds"], Is.EqualTo(MetricType.Gauge));
             Assert.That(
                 samples.Any(x => x.MetricName == "ccu_request_duration_seconds"),
                 Is.True);
@@ -118,7 +124,7 @@ namespace CMon.Tests.Services
             var transition1 = context.Logger.Entries.Last(x => x.Level == LogLevel.Warning);
             Assert.That(transition1.GetProperty("PreviousState"), Is.EqualTo("Online"));
             Assert.That(transition1.GetProperty("State"), Is.EqualTo("Degraded"));
-            Assert.That(transition1.GetProperty("Endpoint"), Is.EqualTo("ControlPoll"));
+            Assert.That(transition1.GetProperty("Endpoint"), Is.EqualTo("StateAndEvents"));
             Assert.That(transition1.GetProperty("FailureReason"), Is.EqualTo("Timeout"));
             Assert.That(transition1.GetProperty("ConsecutiveFailures"), Is.EqualTo(1));
             Assert.That(transition1.GetProperty("PollIntervalSeconds"), Is.EqualTo(30d));
@@ -139,8 +145,8 @@ namespace CMon.Tests.Services
             var delay3 = context.Worker.ProcessPollResult(failure, TimeSpan.FromSeconds(1), start.AddSeconds(110));
             Assert.That(context.Worker.CurrentConnectionState, Is.EqualTo(ConnectionState.Unavailable));
             Assert.That(context.Worker.ConsecutiveFailures, Is.EqualTo(3));
-            Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(120)));
-            Assert.That(delay3, Is.EqualTo(TimeSpan.FromSeconds(120)));
+            Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(60)));
+            Assert.That(delay3, Is.EqualTo(TimeSpan.FromSeconds(60)));
             Assert.That(context.Logger.Entries.Count(x => x.Level == LogLevel.Error), Is.EqualTo(1));
             Assert.That(context.Logger.Entries.Last(x => x.Level == LogLevel.Error).GetProperty("State"), Is.EqualTo("Unavailable"));
 
@@ -148,7 +154,7 @@ namespace CMon.Tests.Services
 
             var delay4 = context.Worker.ProcessPollResult(failure, TimeSpan.FromSeconds(1), start.AddSeconds(230));
             Assert.That(context.Worker.CurrentConnectionState, Is.EqualTo(ConnectionState.Unavailable));
-            Assert.That(delay4, Is.EqualTo(TimeSpan.FromSeconds(120)));
+            Assert.That(delay4, Is.EqualTo(TimeSpan.FromSeconds(60)));
             Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Error), Is.False);
             Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Debug), Is.True);
 
@@ -159,7 +165,8 @@ namespace CMon.Tests.Services
             Assert.That(context.Worker.CurrentConnectionState, Is.EqualTo(ConnectionState.Degraded));
             Assert.That(context.Worker.ConsecutiveFailures, Is.EqualTo(5));
             Assert.That(context.Worker.ConsecutiveFullFailures, Is.EqualTo(0));
-            Assert.That(delay5, Is.EqualTo(TimeSpan.FromSeconds(120)));
+            Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(30)));
+            Assert.That(delay5, Is.EqualTo(TimeSpan.FromSeconds(27)));
             Assert.That(context.Logger.Entries.Count(x => x.Level == LogLevel.Warning), Is.EqualTo(1));
             Assert.That(
                 context.Logger.Entries.Last(x => x.Level == LogLevel.Warning).GetProperty("PreviousState"),
@@ -183,38 +190,35 @@ namespace CMon.Tests.Services
             Assert.That(recoveryLog.GetProperty("State"), Is.EqualTo("Online"));
             Assert.That(recoveryLog.GetProperty("FailureDurationSeconds"), Is.EqualTo(384d));
             Assert.That(recoveryLog.GetProperty("FailedCycles"), Is.EqualTo(5));
-            Assert.That(recoveryLog.GetProperty("LastEndpoint"), Is.EqualTo("StateAndEvents"));
+            Assert.That(recoveryLog.GetProperty("LastEndpoint"), Is.EqualTo("ControlPoll"));
             Assert.That(recoveryLog.GetProperty("LastFailureReason"), Is.EqualTo("Timeout"));
         }
 
         [Test]
-        public async Task ProcessPollResult_SuccessTimestampUsesRequestCompletionTime()
+        public void ProcessPollResult_PartialRecovery_ReducesBackoffAndUsesStartToStartDelay()
         {
             var context = CreateWorker();
-            var completedAt = DateTimeOffset.FromUnixTimeSeconds(1700000100);
-            var cycleCompletedAt = DateTimeOffset.FromUnixTimeSeconds(1700000120);
+            var now = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+            context.Worker.ProcessPollResult(SuccessResult(), TimeSpan.FromSeconds(1), now);
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.FromSeconds(1), now.AddSeconds(15));
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.FromSeconds(1), now.AddSeconds(45));
 
-            var result = PollResult.Success(new[]
-            {
-                new PollRequestResult
-                {
-                    Endpoint = CcuEndpoint.ControlPoll,
-                    Success = true,
-                    Duration = TimeSpan.FromSeconds(1),
-                    CompletedAt = completedAt
-                },
-                Request(CcuEndpoint.StateAndEvents, true)
-            });
+            Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(60)));
 
-            context.Worker.ProcessPollResult(result, TimeSpan.FromSeconds(3), cycleCompletedAt);
+            var delay1 = context.Worker.ProcessPollResult(PartialResult(), TimeSpan.FromSeconds(5), now.AddSeconds(105));
+            Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(30)));
+            Assert.That(delay1, Is.EqualTo(TimeSpan.FromSeconds(25)));
+            Assert.That(context.Worker.ConsecutiveFailures, Is.EqualTo(3));
+            Assert.That(context.Worker.ConsecutiveFullFailures, Is.EqualTo(0));
 
-            var (samples, _) = await MetricsTestHelper.CollectAsync(context.Registry);
-            Assert.That(
-                samples.FindByMetric("ccu_last_success_timestamp_seconds", ("endpoint", "ControlPoll"))?.Value,
-                Is.EqualTo(completedAt.ToUnixTimeSeconds()));
-            Assert.That(
-                samples.FindByMetric("ccu_last_success_timestamp_seconds", ("endpoint", "StateAndEvents"))?.Value,
-                Is.EqualTo(cycleCompletedAt.ToUnixTimeSeconds()));
+            var delay2 = context.Worker.ProcessPollResult(PartialResult(), TimeSpan.FromSeconds(35), now.AddSeconds(135));
+            Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(30)));
+            Assert.That(delay2, Is.EqualTo(TimeSpan.Zero));
+            Assert.That(context.Worker.ConsecutiveFailures, Is.EqualTo(4));
+
+            var delay3 = context.Worker.ProcessPollResult(FailureResult(), TimeSpan.FromSeconds(1), now.AddSeconds(170));
+            Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(30)));
+            Assert.That(delay3, Is.EqualTo(TimeSpan.FromSeconds(30)));
         }
 
         [Test]
@@ -228,7 +232,7 @@ namespace CMon.Tests.Services
             {
                 new PollRequestResult
                 {
-                    Endpoint = CcuEndpoint.ControlPoll,
+                    Endpoint = CcuEndpoint.StateAndEvents,
                     Success = false,
                     ApiResponseSuccess = true,
                     Duration = TimeSpan.FromSeconds(1),
@@ -239,16 +243,17 @@ namespace CMon.Tests.Services
 
             context.Worker.ProcessPollResult(result, TimeSpan.FromSeconds(1), now.AddSeconds(15));
             context.Worker.ProcessPollResult(result, TimeSpan.FromSeconds(1), now.AddSeconds(45));
-            context.Worker.ProcessPollResult(result, TimeSpan.FromSeconds(1), now.AddSeconds(105));
+            var delay3 = context.Worker.ProcessPollResult(result, TimeSpan.FromSeconds(1), now.AddSeconds(105));
 
             Assert.That(context.Worker.CurrentConnectionState, Is.EqualTo(ConnectionState.Degraded));
             Assert.That(context.Worker.ConsecutiveFailures, Is.EqualTo(3));
             Assert.That(context.Worker.ConsecutiveFullFailures, Is.EqualTo(0));
-            Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(120)));
+            Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(60)));
+            Assert.That(delay3, Is.EqualTo(TimeSpan.FromSeconds(60)));
         }
 
         [Test]
-        public void ProcessPollResult_BackoffIsCappedByConfiguration()
+        public void ProcessPollResult_BackoffIsCappedAtConfiguredMaximum()
         {
             var context = CreateWorker(options => options.MaxPollIntervalSeconds = 45);
             var now = DateTimeOffset.FromUnixTimeSeconds(1700000000);
@@ -355,7 +360,143 @@ namespace CMon.Tests.Services
         }
 
         [Test]
-        public async Task RunAsync_UsesFullBackoffDelayAfterFailedCycleAndStopsWithoutErrorOnCancellation()
+        public async Task ProcessPollResult_ProfileAuxiliaryLoggingAndMetricsDoNotAffectConnectionState()
+        {
+            var context = CreateWorker();
+            var now = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+            var timeoutException = new TaskCanceledException("profile timeout");
+
+            var result = SuccessResult(AuxiliaryRequest(
+                CcuEndpoint.ProfilesInitial,
+                success: false,
+                reason: PollFailureReason.Timeout,
+                exception: timeoutException));
+
+            var delay = context.Worker.ProcessPollResult(result, TimeSpan.FromSeconds(2), now);
+
+            Assert.That(context.Worker.CurrentConnectionState, Is.EqualTo(ConnectionState.Online));
+            Assert.That(context.Worker.ConsecutiveFailures, Is.EqualTo(0));
+            Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(15)));
+            Assert.That(delay, Is.EqualTo(TimeSpan.FromSeconds(13)));
+
+            var warning = context.Logger.Entries.Single(x => x.Level == LogLevel.Warning);
+            Assert.That(warning.GetProperty("Endpoint"), Is.EqualTo("ProfilesInitial"));
+            Assert.That(warning.GetProperty("FailureReason"), Is.EqualTo("Timeout"));
+            Assert.That(warning.GetProperty("ConsecutiveFailures"), Is.EqualTo(1));
+            Assert.That(warning.Exception, Is.SameAs(timeoutException));
+
+            var (samples, _) = await MetricsTestHelper.CollectAsync(context.Registry);
+            Assert.That(samples.FindByMetric("ccu_connection_state", ("state", "online"))?.Value, Is.EqualTo(1));
+            Assert.That(
+                samples.FindByMetric("ccu_request_failures_total", ("endpoint", "ProfilesInitial"), ("reason", "timeout"))?.Value,
+                Is.EqualTo(1));
+            Assert.That(
+                samples.FindByMetric("ccu_last_success_timestamp_seconds", ("endpoint", "ProfilesInitial")),
+                Is.Null);
+            Assert.That(
+                samples.FindByMetric("ccu_last_success_timestamp_seconds", ("endpoint", "StateAndEvents"))?.Value,
+                Is.EqualTo(1700000000));
+            Assert.That(samples.FindByMetric("ccu_poll_cycles_total", ("result", "partial"))?.Value, Is.EqualTo(1));
+            Assert.That(samples.FindByMetric("ccu_poll_cycles_total", ("result", "success")), Is.Null);
+            Assert.That(
+                samples.FindByMetric("ccu_last_full_success_timestamp_seconds")?.Value,
+                Is.Not.EqualTo(1700000000d));
+
+            context.Logger.Entries.Clear();
+
+            context.Worker.ProcessPollResult(result, TimeSpan.FromSeconds(2), now.AddSeconds(15));
+
+            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Warning), Is.False);
+            Assert.That(context.Logger.Entries.Count(x => x.Level == LogLevel.Debug), Is.EqualTo(1));
+
+            context.Logger.Entries.Clear();
+
+            var recovered = SuccessResult(AuxiliaryRequest(CcuEndpoint.ProfilesInitial, success: true));
+            context.Worker.ProcessPollResult(recovered, TimeSpan.FromSeconds(2), now.AddSeconds(30));
+
+            var info = context.Logger.Entries.Single(x => x.Level == LogLevel.Information);
+            Assert.That(info.Message, Does.Contain("profiles initialization recovered"));
+            Assert.That(info.GetProperty("Endpoint"), Is.EqualTo("ProfilesInitial"));
+            Assert.That(info.GetProperty("FailedAttempts"), Is.EqualTo(2));
+            Assert.That(info.GetProperty("FailureDurationSeconds"), Is.EqualTo(30d));
+            Assert.That(context.Worker.CurrentConnectionState, Is.EqualTo(ConnectionState.Online));
+
+            var (recoveredSamples, _) = await MetricsTestHelper.CollectAsync(context.Registry);
+            Assert.That(recoveredSamples.FindByMetric("ccu_poll_cycles_total", ("result", "success"))?.Value, Is.EqualTo(1));
+            Assert.That(
+                recoveredSamples.FindByMetric("ccu_last_full_success_timestamp_seconds")?.Value,
+                Is.EqualTo(1700000030d));
+            Assert.That(
+                recoveredSamples.FindByMetric("ccu_last_success_timestamp_seconds", ("endpoint", "ProfilesInitial"))?.Value,
+                Is.EqualTo(1700000030d));
+
+            context.Logger.Entries.Clear();
+
+            var unexpected = SuccessResult(AuxiliaryRequest(
+                CcuEndpoint.ProfilesInitial,
+                success: false,
+                reason: PollFailureReason.Unexpected,
+                exception: new InvalidOperationException("profile bug")));
+            context.Worker.ProcessPollResult(unexpected, TimeSpan.FromSeconds(2), now.AddSeconds(45));
+
+            var firstUnexpected = context.Logger.Entries.Single(x => x.Level == LogLevel.Warning);
+            Assert.That(firstUnexpected.GetProperty("Endpoint"), Is.EqualTo("ProfilesInitial"));
+            Assert.That(firstUnexpected.GetProperty("FailureReason"), Is.EqualTo("Unexpected"));
+            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Error), Is.False);
+            Assert.That(context.Worker.CurrentConnectionState, Is.EqualTo(ConnectionState.Online));
+
+            context.Logger.Entries.Clear();
+            context.Worker.ProcessPollResult(unexpected, TimeSpan.FromSeconds(2), now.AddSeconds(60));
+
+            Assert.That(context.Logger.Entries.Count(x => x.Level == LogLevel.Error), Is.EqualTo(1));
+            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Warning), Is.False);
+            Assert.That(context.Worker.CurrentConnectionState, Is.EqualTo(ConnectionState.Online));
+
+            var (afterUnexpected, _) = await MetricsTestHelper.CollectAsync(context.Registry);
+            Assert.That(
+                afterUnexpected.FindByMetric("ccu_last_full_success_timestamp_seconds")?.Value,
+                Is.EqualTo(1700000030d));
+        }
+
+        [Test]
+        public async Task ProcessPollResult_SuccessTimestampUsesRequestCompletionTime()
+        {
+            var context = CreateWorker();
+            var completedAt = DateTimeOffset.FromUnixTimeSeconds(1700000100);
+            var cycleCompletedAt = DateTimeOffset.FromUnixTimeSeconds(1700000120);
+
+            var stateRequest = Request(CcuEndpoint.StateAndEvents, true);
+            stateRequest = new PollRequestResult
+            {
+                Endpoint = stateRequest.Endpoint,
+                Success = stateRequest.Success,
+                ApiResponseSuccess = stateRequest.ApiResponseSuccess,
+                Duration = stateRequest.Duration,
+                CompletedAt = completedAt,
+                FailureReason = stateRequest.FailureReason,
+                Exception = stateRequest.Exception,
+                HttpStatusCode = stateRequest.HttpStatusCode,
+                CcuStatusCode = stateRequest.CcuStatusCode
+            };
+            var result = PollResult.Success(new[]
+            {
+                stateRequest,
+                Request(CcuEndpoint.ControlPoll, true)
+            });
+
+            context.Worker.ProcessPollResult(result, TimeSpan.FromSeconds(3), cycleCompletedAt);
+
+            var (samples, _) = await MetricsTestHelper.CollectAsync(context.Registry);
+            Assert.That(
+                samples.FindByMetric("ccu_last_success_timestamp_seconds", ("endpoint", "StateAndEvents"))?.Value,
+                Is.EqualTo(completedAt.ToUnixTimeSeconds()));
+            Assert.That(
+                samples.FindByMetric("ccu_last_success_timestamp_seconds", ("endpoint", "ControlPoll"))?.Value,
+                Is.EqualTo(cycleCompletedAt.ToUnixTimeSeconds()));
+        }
+
+        [Test]
+        public async Task RunAsync_UsesFullBackoffDelayAfterFailedCycleAndTracksCompletedCycle()
         {
             var cancellation = new CancellationTokenSource();
             var poller = new Mock<IDevicePoller>();
@@ -369,6 +510,30 @@ namespace CMon.Tests.Services
             Assert.That(context.Worker.Delays, Is.EqualTo(new[] { TimeSpan.FromSeconds(30) }));
             Assert.That(context.Worker.CurrentConnectionState, Is.EqualTo(ConnectionState.Degraded));
             Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Error), Is.False);
+            Assert.That(context.Logger.Entries.Last().Message, Does.Contain("Service stopping"));
+
+            var (samples, _) = await MetricsTestHelper.CollectAsync(context.Registry);
+            Assert.That(
+                samples.FindByMetric("ccu_last_poll_cycle_completed_timestamp_seconds")?.Value,
+                Is.GreaterThan(0));
+        }
+
+        [Test]
+        public async Task RunAsync_WhenCancelledDuringDelay_StopsWithoutLoggingError()
+        {
+            var cancellation = new CancellationTokenSource();
+            var poller = new Mock<IDevicePoller>();
+            poller.Setup(x => x.Poll(It.IsAny<CancellationToken>()))
+                .ReturnsAsync(SuccessResult());
+            var context = CreateWorker(poller: poller.Object);
+            context.Worker.ThrowOnCanceledDelay = true;
+            context.Worker.OnDelay = _ => cancellation.Cancel();
+
+            await context.Worker.RunAsync(cancellation.Token);
+
+            Assert.That(context.Worker.Delays, Has.Count.EqualTo(1));
+            Assert.That(context.Worker.CurrentConnectionState, Is.EqualTo(ConnectionState.Online));
+            Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
             Assert.That(context.Logger.Entries.Last().Message, Does.Contain("Service stopping"));
         }
 
@@ -395,15 +560,128 @@ namespace CMon.Tests.Services
 
             var (samples, _) = await MetricsTestHelper.CollectAsync(context.Registry);
             Assert.That(samples.FindByMetric("ccu_poll_cycles_total"), Is.Null);
+            Assert.That(
+                samples.FindByMetric("ccu_last_poll_cycle_completed_timestamp_seconds")?.Value,
+                Is.GreaterThan(0));
         }
 
-        private static PollResult SuccessResult()
+        [Test]
+        public async Task RunAsync_WhenPollReturnsCancelled_RecordsCompletedRequestMetricsAndStops()
         {
-            return PollResult.Success(new[]
+            var completedAt = DateTimeOffset.FromUnixTimeSeconds(1700000500);
+            var cancelledResult = PollResult.Cancelled(new[]
             {
-                Request(CcuEndpoint.ControlPoll, true),
-                Request(CcuEndpoint.StateAndEvents, true)
+                new PollRequestResult
+                {
+                    Endpoint = CcuEndpoint.StateAndEvents,
+                    Success = true,
+                    ApiResponseSuccess = true,
+                    Duration = TimeSpan.FromSeconds(2),
+                    CompletedAt = completedAt,
+                    HttpStatusCode = HttpStatusCode.OK,
+                    CcuStatusCode = CMon.Models.Ccu.StatusCode.Ok
+                }
             });
+
+            var poller = new Mock<IDevicePoller>();
+            poller.Setup(x => x.Poll(It.IsAny<CancellationToken>()))
+                .ReturnsAsync(cancelledResult);
+            var context = CreateWorker(poller: poller.Object);
+
+            await context.Worker.RunAsync(CancellationToken.None);
+
+            Assert.That(context.Worker.Delays, Is.Empty);
+            Assert.That(context.Worker.CurrentConnectionState, Is.Null);
+            Assert.That(context.Worker.ConsecutiveFailures, Is.EqualTo(0));
+            Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
+
+            var (samples, _) = await MetricsTestHelper.CollectAsync(context.Registry);
+            Assert.That(
+                samples.FindByMetric("ccu_last_success_timestamp_seconds", ("endpoint", "StateAndEvents"))?.Value,
+                Is.EqualTo(completedAt.ToUnixTimeSeconds()));
+            Assert.That(
+                samples.FindByMetric("ccu_last_poll_cycle_completed_timestamp_seconds")?.Value,
+                Is.GreaterThan(0));
+            Assert.That(samples.FindByMetric("ccu_poll_cycles_total"), Is.Null);
+        }
+
+        [Test]
+        public async Task RunAsync_WhenProcessingResultThrows_ContinuesLoopAndUpdatesCompletedTimestamp()
+        {
+            var cancellation = new CancellationTokenSource();
+            var poller = new Mock<IDevicePoller>();
+            poller.Setup(x => x.Poll(It.IsAny<CancellationToken>()))
+                .ReturnsAsync((PollResult)null);
+            var context = CreateWorker(poller: poller.Object);
+            context.Worker.OnDelay = _ => cancellation.Cancel();
+
+            await context.Worker.RunAsync(cancellation.Token);
+
+            Assert.That(context.Worker.Delays, Is.EqualTo(new[] { TimeSpan.FromSeconds(30) }));
+            Assert.That(context.Logger.Entries.Any(x =>
+                x.Level == LogLevel.Error
+                && x.Message.Contains("Unexpected error while processing CCU API polling result")), Is.True);
+
+            var (samples, _) = await MetricsTestHelper.CollectAsync(context.Registry);
+            Assert.That(
+                samples.FindByMetric("ccu_last_poll_cycle_completed_timestamp_seconds")?.Value,
+                Is.GreaterThan(0));
+        }
+
+        [Test]
+        public async Task RunAsync_RecoversAutomaticallyAfterSeriesOfFailures()
+        {
+            var cancellation = new CancellationTokenSource();
+            var delaysObserved = 0;
+            var poller = new Mock<IDevicePoller>();
+            poller.SetupSequence(x => x.Poll(It.IsAny<CancellationToken>()))
+                .ReturnsAsync(FailureResult())
+                .ReturnsAsync(FailureResult())
+                .ReturnsAsync(FailureResult())
+                .ReturnsAsync(SuccessResult());
+            var context = CreateWorker(poller: poller.Object);
+            context.Worker.OnDelay = _ =>
+            {
+                delaysObserved++;
+                if (delaysObserved == 4)
+                {
+                    cancellation.Cancel();
+                }
+            };
+
+            await context.Worker.RunAsync(cancellation.Token);
+
+            Assert.That(context.Worker.Delays, Has.Count.EqualTo(4));
+            Assert.That(context.Worker.Delays[0], Is.EqualTo(TimeSpan.FromSeconds(30)));
+            Assert.That(context.Worker.Delays[1], Is.EqualTo(TimeSpan.FromSeconds(60)));
+            Assert.That(context.Worker.Delays[2], Is.EqualTo(TimeSpan.FromSeconds(60)));
+            Assert.That(context.Worker.Delays[3], Is.GreaterThan(TimeSpan.Zero));
+            Assert.That(context.Worker.Delays[3], Is.LessThanOrEqualTo(TimeSpan.FromSeconds(15)));
+            Assert.That(context.Worker.CurrentConnectionState, Is.EqualTo(ConnectionState.Online));
+            Assert.That(context.Worker.ConsecutiveFailures, Is.EqualTo(0));
+            Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(15)));
+            Assert.That(context.Logger.Entries.Any(x =>
+                x.Level == LogLevel.Information && x.Message.Contains("availability restored")), Is.True);
+            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Error), Is.True);
+
+            var (samples, _) = await MetricsTestHelper.CollectAsync(context.Registry);
+            Assert.That(
+                samples.FindByMetric("ccu_poll_cycles_total", ("result", "success"))?.Value,
+                Is.EqualTo(1));
+            Assert.That(
+                samples.FindByMetric("ccu_poll_cycles_total", ("result", "failure"))?.Value,
+                Is.EqualTo(3));
+        }
+
+        private static PollResult SuccessResult(params PollRequestResult[] auxiliaryRequests)
+        {
+            return PollResult.Success(
+                new[]
+                {
+                    Request(CcuEndpoint.StateAndEvents, true),
+                    Request(CcuEndpoint.ControlPoll, true)
+                },
+                auxiliaryRequests);
         }
 
         private static PollResult FailureResult(
@@ -412,7 +690,7 @@ namespace CMon.Tests.Services
         {
             return PollResult.Failed(new[]
             {
-                Request(CcuEndpoint.ControlPoll, false, reason, exception ?? new TaskCanceledException("timeout"))
+                Request(CcuEndpoint.StateAndEvents, false, reason, exception ?? new TaskCanceledException("timeout"))
             });
         }
 
@@ -420,8 +698,12 @@ namespace CMon.Tests.Services
         {
             return PollResult.Partial(new[]
             {
-                Request(CcuEndpoint.ControlPoll, true),
-                Request(CcuEndpoint.StateAndEvents, false, PollFailureReason.Timeout, new TaskCanceledException("timeout"))
+                Request(CcuEndpoint.StateAndEvents, true),
+                Request(
+                    CcuEndpoint.ControlPoll,
+                    false,
+                    PollFailureReason.Timeout,
+                    new TaskCanceledException("timeout"))
             });
         }
 
@@ -435,12 +717,22 @@ namespace CMon.Tests.Services
             {
                 Endpoint = endpoint,
                 Success = success,
+                ApiResponseSuccess = success,
                 Duration = TimeSpan.FromSeconds(1),
                 FailureReason = reason,
                 Exception = exception,
                 HttpStatusCode = success ? HttpStatusCode.OK : null,
                 CcuStatusCode = success ? CMon.Models.Ccu.StatusCode.Ok : null
             };
+        }
+
+        private static PollRequestResult AuxiliaryRequest(
+            CcuEndpoint endpoint,
+            bool success,
+            PollFailureReason? reason = null,
+            Exception exception = null)
+        {
+            return Request(endpoint, success, reason, exception);
         }
 
         private static WorkerContext CreateWorker(
@@ -492,10 +784,10 @@ namespace CMon.Tests.Services
         {
             public TestPollingWorker(
                 ILogger<PollingWorker> logger,
-                IOptions<AppOptions> settings,
+                IOptions<AppOptions> options,
                 IServiceProvider serviceProvider,
                 IMetricFactory metricFactory)
-                : base(logger, settings, serviceProvider, metricFactory)
+                : base(logger, options, serviceProvider, metricFactory)
             {
             }
 
@@ -503,10 +795,18 @@ namespace CMon.Tests.Services
 
             public Action<TimeSpan> OnDelay { get; set; }
 
+            public bool ThrowOnCanceledDelay { get; set; }
+
             protected override Task DelayAsync(TimeSpan delay, CancellationToken cancellationToken)
             {
                 Delays.Add(delay);
                 OnDelay?.Invoke(delay);
+
+                if (ThrowOnCanceledDelay && cancellationToken.IsCancellationRequested)
+                {
+                    return Task.FromCanceled(cancellationToken);
+                }
+
                 return Task.CompletedTask;
             }
         }

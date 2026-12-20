@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Internal;
 using Microsoft.Extensions.Logging;
 using Prometheus.Client;
 using Prometheus.Client.Collectors;
@@ -10,6 +12,11 @@ using Prometheus.Client.MetricsWriter;
 
 namespace CMon.Tests
 {
+    internal sealed class TestClock : ISystemClock
+    {
+        public DateTimeOffset UtcNow { get; set; } = DateTimeOffset.UtcNow;
+    }
+
     internal sealed class TestLogger<T> : ILogger<T>
     {
         private readonly object _sync = new object();
