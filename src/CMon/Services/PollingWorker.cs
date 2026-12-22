@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
@@ -28,6 +29,12 @@ namespace CMon.Services
         private const string ProfilesRecoveryMessageTemplate =
             "CCU profiles initialization recovered: endpoint {Endpoint}, failed attempts {FailedAttempts}, failure duration {FailureDurationSeconds} s";
 
+        private const string ConnectionUnavailableMessageTemplate =
+            "CCU connection unavailable for {UnavailableDuration}";
+
+        private const string ConnectionRestoredAfterLongOutageMessageTemplate =
+            "CCU connection restored after {UnavailableDuration}";
+
         private static readonly double[] RequestDurationBuckets =
         {
             0.25, 0.5, 1, 2, 5, 10, 20, 30, 45, 60, 120
@@ -48,6 +55,7 @@ namespace CMon.Services
         private readonly TimeSpan _basePollInterval;
         private readonly TimeSpan _partialPollInterval;
         private readonly TimeSpan _maxPollInterval;
+        private readonly TimeSpan _connectionLossWarningInterval;
 
         private readonly IMetricFamily<IGauge> _connectionStateMetric;
         private readonly IMetricFamily<ICounter> _pollCyclesMetric;
@@ -69,6 +77,10 @@ namespace CMon.Services
         private bool _profileFailureActive;
         private int _profileFailures;
         private DateTimeOffset? _profileFailureSince;
+        private DateTimeOffset? _connectionLossMonitoringStartedAt;
+        private DateTimeOffset? _lastSuccessfulResponseAt;
+        private DateTimeOffset? _nextConnectionLossWarningAt;
+        private bool _connectionLossWarningActive;
 
         public PollingWorker(
             ILogger<PollingWorker> logger,
@@ -84,6 +96,8 @@ namespace CMon.Services
             _maxPollInterval = TimeSpan.FromSeconds(maxSeconds);
             _partialPollInterval = TimeSpan.FromSeconds(
                 Math.Min(_basePollInterval.TotalSeconds * 2, _maxPollInterval.TotalSeconds));
+            _connectionLossWarningInterval = TimeSpan.FromMinutes(
+                Math.Max(0, settings.Value.ConnectionLossWarningMinutes));
             _pollInterval = _basePollInterval;
 
             _connectionStateMetric = metricFactory.CreateGauge(
@@ -147,6 +161,8 @@ namespace CMon.Services
             _logger.LogInformation(
                 "Service starting, poll interval {PollIntervalSeconds} s.",
                 _basePollInterval.TotalSeconds);
+
+            _connectionLossMonitoringStartedAt ??= DateTimeOffset.UtcNow;
 
             while (cancellationToken.IsCancellationRequested == false)
             {
@@ -246,6 +262,8 @@ namespace CMon.Services
                 return TimeSpan.Zero;
             }
 
+            ProcessConnectionLossNotifications(result, now);
+
             var allExecutedRequestsSucceeded = result.Outcome == PollOutcome.Success
                 && AllRequestsSucceeded(result.AuxiliaryRequests);
             var anyExecutedRequestSucceeded = HasAnySuccessfulRequest(result.Requests)
@@ -289,7 +307,7 @@ namespace CMon.Services
                 }
                 else if (previousState == null)
                 {
-                    _logger.LogDebug(
+                    _logger.LogInformation(
                         "CCU API initial poll succeeded, state is {State}.",
                         ConnectionState.Online.ToString());
                 }
@@ -359,8 +377,10 @@ namespace CMon.Services
             if (stateChanged)
             {
                 var exception = logFailure ? failedRequest?.Exception ?? result.Exception : null;
+                var isUnexpectedFailure = logFailure
+                    && (failedRequest == null || !IsExpectedFailure(failedRequest));
 
-                if (nextState == ConnectionState.Unavailable)
+                if (isUnexpectedFailure)
                 {
                     _logger.LogError(
                         exception,
@@ -377,7 +397,7 @@ namespace CMon.Services
                 }
                 else
                 {
-                    _logger.LogWarning(
+                    _logger.LogInformation(
                         exception,
                         TransitionMessageTemplate,
                         previous?.ToString() ?? "Unknown",
@@ -524,9 +544,9 @@ namespace CMon.Services
 
                     var expectedFailure = IsExpectedFailure(request);
 
-                    if (_profileFailures == 1)
+                    if (!expectedFailure)
                     {
-                        _logger.LogWarning(
+                        _logger.LogError(
                             request.Exception,
                             ProfilesFailureMessageTemplate,
                             request.Endpoint.ToString(),
@@ -536,9 +556,9 @@ namespace CMon.Services
                             request.CcuStatusCode?.ToString(),
                             request.StatusDescription);
                     }
-                    else if (!expectedFailure)
+                    else if (_profileFailures == 1)
                     {
-                        _logger.LogError(
+                        _logger.LogInformation(
                             request.Exception,
                             ProfilesFailureMessageTemplate,
                             request.Endpoint.ToString(),
@@ -562,6 +582,161 @@ namespace CMon.Services
                     }
                 }
             }
+        }
+
+        private void ProcessConnectionLossNotifications(PollResult result, DateTimeOffset now)
+        {
+            if (_connectionLossWarningInterval <= TimeSpan.Zero)
+            {
+                return;
+            }
+
+            _connectionLossMonitoringStartedAt ??= now;
+
+            if (TryGetSuccessfulResponseRange(result, now, out var firstSuccessfulAt, out var lastSuccessfulAt))
+            {
+                if (_connectionLossWarningActive)
+                {
+                    var unavailableSince = _lastSuccessfulResponseAt ?? _connectionLossMonitoringStartedAt.Value;
+                    var unavailableDuration = firstSuccessfulAt - unavailableSince;
+
+                    if (unavailableDuration < TimeSpan.Zero)
+                    {
+                        unavailableDuration = TimeSpan.Zero;
+                    }
+
+                    _logger.LogWarning(
+                        ConnectionRestoredAfterLongOutageMessageTemplate,
+                        FormatUnavailableDuration(unavailableDuration));
+                }
+
+                _lastSuccessfulResponseAt = lastSuccessfulAt;
+                _connectionLossWarningActive = false;
+                _nextConnectionLossWarningAt = null;
+            }
+
+            var lastAvailableAt = _lastSuccessfulResponseAt ?? _connectionLossMonitoringStartedAt.Value;
+            var currentUnavailableDuration = now - lastAvailableAt;
+
+            if (currentUnavailableDuration < TimeSpan.Zero)
+            {
+                currentUnavailableDuration = TimeSpan.Zero;
+            }
+
+            if (_connectionLossWarningActive)
+            {
+                if (!_nextConnectionLossWarningAt.HasValue || now < _nextConnectionLossWarningAt.Value)
+                {
+                    return;
+                }
+            }
+            else if (currentUnavailableDuration < _connectionLossWarningInterval)
+            {
+                return;
+            }
+
+            _logger.LogWarning(
+                ConnectionUnavailableMessageTemplate,
+                FormatUnavailableDuration(currentUnavailableDuration));
+
+            _connectionLossWarningActive = true;
+            _nextConnectionLossWarningAt = now + _connectionLossWarningInterval;
+        }
+
+        private static bool TryGetSuccessfulResponseRange(
+            PollResult result,
+            DateTimeOffset now,
+            out DateTimeOffset firstSuccessfulAt,
+            out DateTimeOffset lastSuccessfulAt)
+        {
+            var hasValue = false;
+            firstSuccessfulAt = default;
+            lastSuccessfulAt = default;
+
+            CollectSuccessfulResponseTimes(result.Requests, now, ref hasValue, ref firstSuccessfulAt, ref lastSuccessfulAt);
+            CollectSuccessfulResponseTimes(result.AuxiliaryRequests, now, ref hasValue, ref firstSuccessfulAt, ref lastSuccessfulAt);
+
+            return hasValue;
+        }
+
+        private static void CollectSuccessfulResponseTimes(
+            IReadOnlyList<PollRequestResult> requests,
+            DateTimeOffset now,
+            ref bool hasValue,
+            ref DateTimeOffset firstSuccessfulAt,
+            ref DateTimeOffset lastSuccessfulAt)
+        {
+            if (requests == null)
+            {
+                return;
+            }
+
+            for (var i = 0; i < requests.Count; i++)
+            {
+                var request = requests[i];
+
+                if (!request.Success && !request.ApiResponseSuccess)
+                {
+                    continue;
+                }
+
+                var completedAt = request.CompletedAt ?? now;
+
+                if (!hasValue)
+                {
+                    hasValue = true;
+                    firstSuccessfulAt = completedAt;
+                    lastSuccessfulAt = completedAt;
+                    continue;
+                }
+
+                if (completedAt < firstSuccessfulAt)
+                {
+                    firstSuccessfulAt = completedAt;
+                }
+
+                if (completedAt > lastSuccessfulAt)
+                {
+                    lastSuccessfulAt = completedAt;
+                }
+            }
+        }
+
+        private static string FormatUnavailableDuration(TimeSpan duration)
+        {
+            if (duration < TimeSpan.Zero)
+            {
+                duration = TimeSpan.Zero;
+            }
+
+            var totalHours = (int)duration.TotalHours;
+            var days = totalHours / 24;
+            var hours = totalHours % 24;
+            var minutes = duration.Minutes;
+            var seconds = duration.Seconds;
+            var parts = new List<string>(4);
+
+            if (days > 0)
+            {
+                parts.Add(string.Format(CultureInfo.InvariantCulture, "{0}d", days));
+            }
+
+            if (hours > 0 || days > 0)
+            {
+                parts.Add(string.Format(CultureInfo.InvariantCulture, "{0}h", hours));
+            }
+
+            if (minutes > 0 || hours > 0 || days > 0)
+            {
+                parts.Add(string.Format(CultureInfo.InvariantCulture, "{0}m", minutes));
+            }
+
+            if (seconds > 0 || parts.Count == 0)
+            {
+                parts.Add(string.Format(CultureInfo.InvariantCulture, "{0}s", seconds));
+            }
+
+            return string.Join(" ", parts);
         }
 
         private void UpdateStateMetrics(ConnectionState state)

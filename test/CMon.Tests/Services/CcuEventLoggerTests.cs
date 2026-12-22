@@ -35,7 +35,7 @@ namespace CMon.Tests.Services
 
             Assert.That(logger.Entries, Has.Count.EqualTo(1));
             var entry = logger.Entries[0];
-            Assert.That(entry.Level, Is.EqualTo(LogLevel.Information));
+            Assert.That(entry.Level, Is.EqualTo(LogLevel.Warning));
             Assert.That(entry.GetProperty("EventId"), Is.EqualTo(42L));
             Assert.That(entry.GetProperty("EventType"), Is.EqualTo("Arm"));
             Assert.That(entry.GetProperty("EventNumber"), Is.EqualTo(3));

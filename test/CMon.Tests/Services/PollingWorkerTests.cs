@@ -26,6 +26,7 @@ namespace CMon.Tests.Services
             Assert.That(options.MaxPollIntervalSeconds, Is.EqualTo(60));
             Assert.That(options.HttpTimeoutSeconds, Is.EqualTo(30));
             Assert.That(options.ProfileRetrySeconds, Is.EqualTo(120));
+            Assert.That(options.ConnectionLossWarningMinutes, Is.EqualTo(180));
         }
 
         [Test]
@@ -43,8 +44,14 @@ namespace CMon.Tests.Services
             Assert.That(context.Worker.ConsecutiveFailures, Is.EqualTo(0));
             Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(15)));
             Assert.That(delay, Is.EqualTo(TimeSpan.FromSeconds(13)));
+            var initialLog = context.Logger.Entries.Single(x => x.Level == LogLevel.Information);
+            Assert.That(initialLog.Message, Is.EqualTo("CCU API initial poll succeeded, state is Online."));
+            Assert.That(initialLog.GetProperty("State"), Is.EqualTo("Online"));
             Assert.That(
-                context.Logger.Entries.Any(x => x.Level >= LogLevel.Information),
+                context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning),
+                Is.False);
+            Assert.That(
+                context.Logger.Entries.Any(x => x.Message.Contains("availability restored")),
                 Is.False);
 
             var (samples, types) = await MetricsTestHelper.CollectAsync(context.Registry);
@@ -121,7 +128,8 @@ namespace CMon.Tests.Services
             Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(30)));
             Assert.That(delay1, Is.EqualTo(TimeSpan.FromSeconds(30)));
 
-            var transition1 = context.Logger.Entries.Last(x => x.Level == LogLevel.Warning);
+            var transition1 = context.Logger.Entries.Last(x => x.Level == LogLevel.Information);
+            Assert.That(transition1.Message, Does.Contain("availability changed"));
             Assert.That(transition1.GetProperty("PreviousState"), Is.EqualTo("Online"));
             Assert.That(transition1.GetProperty("State"), Is.EqualTo("Degraded"));
             Assert.That(transition1.GetProperty("Endpoint"), Is.EqualTo("StateAndEvents"));
@@ -129,6 +137,7 @@ namespace CMon.Tests.Services
             Assert.That(transition1.GetProperty("ConsecutiveFailures"), Is.EqualTo(1));
             Assert.That(transition1.GetProperty("PollIntervalSeconds"), Is.EqualTo(30d));
             Assert.That(transition1.Exception, Is.TypeOf<TaskCanceledException>());
+            Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
 
             context.Logger.Entries.Clear();
 
@@ -137,7 +146,7 @@ namespace CMon.Tests.Services
             Assert.That(context.Worker.ConsecutiveFailures, Is.EqualTo(2));
             Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(60)));
             Assert.That(delay2, Is.EqualTo(TimeSpan.FromSeconds(60)));
-            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Warning), Is.False);
+            Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
             Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Debug), Is.True);
 
             context.Logger.Entries.Clear();
@@ -147,15 +156,16 @@ namespace CMon.Tests.Services
             Assert.That(context.Worker.ConsecutiveFailures, Is.EqualTo(3));
             Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(60)));
             Assert.That(delay3, Is.EqualTo(TimeSpan.FromSeconds(60)));
-            Assert.That(context.Logger.Entries.Count(x => x.Level == LogLevel.Error), Is.EqualTo(1));
-            Assert.That(context.Logger.Entries.Last(x => x.Level == LogLevel.Error).GetProperty("State"), Is.EqualTo("Unavailable"));
+            Assert.That(context.Logger.Entries.Count(x => x.Level == LogLevel.Information), Is.EqualTo(1));
+            Assert.That(context.Logger.Entries.Last(x => x.Level == LogLevel.Information).GetProperty("State"), Is.EqualTo("Unavailable"));
+            Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
 
             context.Logger.Entries.Clear();
 
             var delay4 = context.Worker.ProcessPollResult(failure, TimeSpan.FromSeconds(1), start.AddSeconds(230));
             Assert.That(context.Worker.CurrentConnectionState, Is.EqualTo(ConnectionState.Unavailable));
             Assert.That(delay4, Is.EqualTo(TimeSpan.FromSeconds(60)));
-            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Error), Is.False);
+            Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
             Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Debug), Is.True);
 
             context.Logger.Entries.Clear();
@@ -167,13 +177,14 @@ namespace CMon.Tests.Services
             Assert.That(context.Worker.ConsecutiveFullFailures, Is.EqualTo(0));
             Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(30)));
             Assert.That(delay5, Is.EqualTo(TimeSpan.FromSeconds(27)));
-            Assert.That(context.Logger.Entries.Count(x => x.Level == LogLevel.Warning), Is.EqualTo(1));
+            Assert.That(context.Logger.Entries.Count(x => x.Level == LogLevel.Information), Is.EqualTo(1));
             Assert.That(
-                context.Logger.Entries.Last(x => x.Level == LogLevel.Warning).GetProperty("PreviousState"),
+                context.Logger.Entries.Last(x => x.Level == LogLevel.Information).GetProperty("PreviousState"),
                 Is.EqualTo("Unavailable"));
             Assert.That(
-                context.Logger.Entries.Last(x => x.Level == LogLevel.Warning).GetProperty("State"),
+                context.Logger.Entries.Last(x => x.Level == LogLevel.Information).GetProperty("State"),
                 Is.EqualTo("Degraded"));
+            Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
 
             context.Logger.Entries.Clear();
 
@@ -379,11 +390,13 @@ namespace CMon.Tests.Services
             Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(15)));
             Assert.That(delay, Is.EqualTo(TimeSpan.FromSeconds(13)));
 
-            var warning = context.Logger.Entries.Single(x => x.Level == LogLevel.Warning);
-            Assert.That(warning.GetProperty("Endpoint"), Is.EqualTo("ProfilesInitial"));
-            Assert.That(warning.GetProperty("FailureReason"), Is.EqualTo("Timeout"));
-            Assert.That(warning.GetProperty("ConsecutiveFailures"), Is.EqualTo(1));
-            Assert.That(warning.Exception, Is.SameAs(timeoutException));
+            var firstProfileFailure = context.Logger.Entries.Single(x =>
+                x.Level == LogLevel.Information
+                && Equals(x.GetProperty("Endpoint"), CcuEndpoint.ProfilesInitial.ToString()));
+            Assert.That(firstProfileFailure.GetProperty("FailureReason"), Is.EqualTo("Timeout"));
+            Assert.That(firstProfileFailure.GetProperty("ConsecutiveFailures"), Is.EqualTo(1));
+            Assert.That(firstProfileFailure.Exception, Is.SameAs(timeoutException));
+            Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
 
             var (samples, _) = await MetricsTestHelper.CollectAsync(context.Registry);
             Assert.That(samples.FindByMetric("ccu_connection_state", ("state", "online"))?.Value, Is.EqualTo(1));
@@ -406,7 +419,7 @@ namespace CMon.Tests.Services
 
             context.Worker.ProcessPollResult(result, TimeSpan.FromSeconds(2), now.AddSeconds(15));
 
-            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Warning), Is.False);
+            Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
             Assert.That(context.Logger.Entries.Count(x => x.Level == LogLevel.Debug), Is.EqualTo(1));
 
             context.Logger.Entries.Clear();
@@ -439,10 +452,10 @@ namespace CMon.Tests.Services
                 exception: new InvalidOperationException("profile bug")));
             context.Worker.ProcessPollResult(unexpected, TimeSpan.FromSeconds(2), now.AddSeconds(45));
 
-            var firstUnexpected = context.Logger.Entries.Single(x => x.Level == LogLevel.Warning);
+            var firstUnexpected = context.Logger.Entries.Single(x => x.Level == LogLevel.Error);
             Assert.That(firstUnexpected.GetProperty("Endpoint"), Is.EqualTo("ProfilesInitial"));
             Assert.That(firstUnexpected.GetProperty("FailureReason"), Is.EqualTo("Unexpected"));
-            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Error), Is.False);
+            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Warning), Is.False);
             Assert.That(context.Worker.CurrentConnectionState, Is.EqualTo(ConnectionState.Online));
 
             context.Logger.Entries.Clear();
@@ -662,7 +675,7 @@ namespace CMon.Tests.Services
             Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(15)));
             Assert.That(context.Logger.Entries.Any(x =>
                 x.Level == LogLevel.Information && x.Message.Contains("availability restored")), Is.True);
-            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Error), Is.True);
+            Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
 
             var (samples, _) = await MetricsTestHelper.CollectAsync(context.Registry);
             Assert.That(
@@ -671,6 +684,374 @@ namespace CMon.Tests.Services
             Assert.That(
                 samples.FindByMetric("ccu_poll_cycles_total", ("result", "failure"))?.Value,
                 Is.EqualTo(3));
+        }
+
+        [Test]
+        public void ProcessPollResult_LongOutage_DoesNotWarnBeforeConfiguredThreshold()
+        {
+            var context = CreateWorker();
+            var start = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start);
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(179).AddSeconds(59));
+
+            Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
+            Assert.That(
+                context.Logger.Entries.Any(x => x.Message.Contains("CCU connection unavailable for")),
+                Is.False);
+        }
+
+        [Test]
+        public void ProcessPollResult_LongOutage_WarnsAtConfiguredIntervalWithTotalDuration()
+        {
+            var context = CreateWorker();
+            var start = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start);
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(180));
+
+            var warning = context.Logger.Entries.Single(x =>
+                x.Level == LogLevel.Warning
+                && x.Message.Contains("CCU connection unavailable for"));
+            Assert.That(warning.GetProperty("UnavailableDuration"), Is.EqualTo("3h 0m"));
+            Assert.That(warning.Message, Is.EqualTo("CCU connection unavailable for 3h 0m"));
+            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Error), Is.False);
+        }
+
+        [Test]
+        public void ProcessPollResult_LongOutage_RepeatsWarningsAtEachIntervalWithoutDuplicates()
+        {
+            var context = CreateWorker();
+            var start = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start);
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(180));
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(181));
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(359).AddSeconds(30));
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(360));
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(540));
+
+            var warnings = context.Logger.Entries
+                .Where(x => x.Level == LogLevel.Warning
+                    && x.Message.Contains("CCU connection unavailable for"))
+                .ToList();
+
+            Assert.That(warnings, Has.Count.EqualTo(3));
+            Assert.That(
+                warnings.Select(x => x.GetProperty("UnavailableDuration")),
+                Is.EqualTo(new object[] { "3h 0m", "6h 0m", "9h 0m" }));
+        }
+
+        [Test]
+        public void ProcessPollResult_LongOutage_SkippedIntervalsEmitOnlyOneWarningPerCheck()
+        {
+            var context = CreateWorker();
+            var start = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start);
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(900));
+
+            var first = context.Logger.Entries.Where(x =>
+                x.Level == LogLevel.Warning
+                && x.Message.Contains("CCU connection unavailable for")).ToList();
+            Assert.That(first, Has.Count.EqualTo(1));
+            Assert.That(first[0].GetProperty("UnavailableDuration"), Is.EqualTo("15h 0m"));
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(901));
+            Assert.That(
+                context.Logger.Entries.Count(x =>
+                    x.Level == LogLevel.Warning
+                    && x.Message.Contains("CCU connection unavailable for")),
+                Is.EqualTo(1));
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(1080));
+            var warnings = context.Logger.Entries
+                .Where(x => x.Level == LogLevel.Warning
+                    && x.Message.Contains("CCU connection unavailable for"))
+                .ToList();
+            Assert.That(warnings, Has.Count.EqualTo(2));
+            Assert.That(warnings[1].GetProperty("UnavailableDuration"), Is.EqualTo("18h 0m"));
+        }
+
+        [Test]
+        public void ProcessPollResult_ShortOutage_resetsTimerWithoutRestoreWarning()
+        {
+            var context = CreateWorker();
+            var start = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+
+            context.Worker.ProcessPollResult(SuccessResult(), TimeSpan.Zero, start);
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(15));
+            context.Worker.ProcessPollResult(SuccessResult(), TimeSpan.Zero, start.AddMinutes(60));
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(61));
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(200));
+            context.Worker.ProcessPollResult(SuccessResult(), TimeSpan.Zero, start.AddMinutes(201));
+
+            Assert.That(
+                context.Logger.Entries.Any(x =>
+                    x.Message.Contains("CCU connection unavailable for")
+                    || x.Message.Contains("CCU connection restored after")),
+                Is.False);
+            Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
+        }
+
+        [Test]
+        public void ProcessPollResult_PartialSuccess_ResetsConnectionLossTimer()
+        {
+            var context = CreateWorker();
+            var start = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start);
+            context.Worker.ProcessPollResult(PartialResult(), TimeSpan.Zero, start.AddMinutes(100));
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(200));
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(280));
+
+            var warnings = context.Logger.Entries
+                .Where(x => x.Level == LogLevel.Warning
+                    && x.Message.Contains("CCU connection unavailable for"))
+                .ToList();
+
+            Assert.That(warnings, Has.Count.EqualTo(1));
+            Assert.That(warnings[0].GetProperty("UnavailableDuration"), Is.EqualTo("3h 0m"));
+            Assert.That(
+                context.Logger.Entries.Any(x => x.Message.Contains("CCU connection restored after")),
+                Is.False);
+        }
+
+        [Test]
+        public void ProcessPollResult_LongOutageRecovery_LogsOneRestoreWarningAndResetsState()
+        {
+            var context = CreateWorker();
+            var start = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start);
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(180));
+            context.Worker.ProcessPollResult(SuccessResult(), TimeSpan.Zero, start.AddMinutes(240));
+            context.Worker.ProcessPollResult(SuccessResult(), TimeSpan.Zero, start.AddMinutes(241));
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(420));
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(421));
+
+            var restoreWarnings = context.Logger.Entries
+                .Where(x => x.Level == LogLevel.Warning
+                    && x.Message.Contains("CCU connection restored after"))
+                .ToList();
+            Assert.That(restoreWarnings, Has.Count.EqualTo(1));
+            Assert.That(restoreWarnings[0].GetProperty("UnavailableDuration"), Is.EqualTo("4h 0m"));
+
+            var unavailableWarnings = context.Logger.Entries
+                .Where(x => x.Level == LogLevel.Warning
+                    && x.Message.Contains("CCU connection unavailable for"))
+                .ToList();
+            Assert.That(unavailableWarnings, Has.Count.EqualTo(2));
+            Assert.That(unavailableWarnings[0].GetProperty("UnavailableDuration"), Is.EqualTo("3h 0m"));
+            Assert.That(unavailableWarnings[1].GetProperty("UnavailableDuration"), Is.EqualTo("3h 0m"));
+        }
+
+        [Test]
+        public void ProcessPollResult_StartupUnavailable_TracksFromMonitoringStart()
+        {
+            var context = CreateWorker();
+            var start = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start);
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(180));
+            context.Worker.ProcessPollResult(SuccessResult(), TimeSpan.Zero, start.AddMinutes(240));
+
+            var warnings = context.Logger.Entries
+                .Where(x => x.Level == LogLevel.Warning)
+                .ToList();
+            Assert.That(warnings, Has.Count.EqualTo(2));
+            Assert.That(warnings[0].Message, Is.EqualTo("CCU connection unavailable for 3h 0m"));
+            Assert.That(warnings[1].Message, Is.EqualTo("CCU connection restored after 4h 0m"));
+        }
+
+        [TestCase(0)]
+        [TestCase(-5)]
+        public void ProcessPollResult_DisabledConnectionLossNotifications_ProduceNoWarnings(int warningMinutes)
+        {
+            var context = CreateWorker(options => options.ConnectionLossWarningMinutes = warningMinutes);
+            var start = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start);
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(1000));
+            context.Worker.ProcessPollResult(SuccessResult(), TimeSpan.Zero, start.AddMinutes(1001));
+
+            Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
+            Assert.That(
+                context.Logger.Entries.Any(x => x.Message.Contains("CCU connection")),
+                Is.False);
+        }
+
+        [Test]
+        public void ProcessPollResult_CustomConnectionLossWarningMinutes_UsesConfiguredInterval()
+        {
+            var context = CreateWorker(options => options.ConnectionLossWarningMinutes = 2);
+            var start = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start);
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(1).AddSeconds(59));
+            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Warning), Is.False);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(2));
+
+            var warning = context.Logger.Entries.Single(x =>
+                x.Level == LogLevel.Warning
+                && x.Message.Contains("CCU connection unavailable for"));
+            Assert.That(warning.GetProperty("UnavailableDuration"), Is.EqualTo("2m"));
+        }
+
+        [Test]
+        public void ProcessPollResult_LongOutageRecovery_UsesFirstSuccessfulResponseTimeForDuration()
+        {
+            var context = CreateWorker();
+            var start = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start);
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(180));
+
+            var recovery = PollResult.Success(new[]
+            {
+                Request(
+                    CcuEndpoint.StateAndEvents,
+                    true,
+                    completedAt: start.AddMinutes(200)),
+                Request(
+                    CcuEndpoint.ControlPoll,
+                    true,
+                    completedAt: start.AddMinutes(230))
+            });
+            context.Worker.ProcessPollResult(recovery, TimeSpan.Zero, start.AddMinutes(240));
+
+            var restoreWarning = context.Logger.Entries.Single(x =>
+                x.Level == LogLevel.Warning
+                && x.Message.Contains("CCU connection restored after"));
+            Assert.That(restoreWarning.GetProperty("UnavailableDuration"), Is.EqualTo("3h 20m"));
+
+            context.Logger.Entries.Clear();
+
+            context.Worker.ProcessPollResult(
+                FailureResult(),
+                TimeSpan.Zero,
+                start.AddMinutes(409).AddSeconds(59));
+            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Warning), Is.False);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(410));
+            var warning = context.Logger.Entries.Single(x => x.Level == LogLevel.Warning);
+            Assert.That(warning.GetProperty("UnavailableDuration"), Is.EqualTo("3h 0m"));
+        }
+
+        [Test]
+        public void ProcessPollResult_AuxiliarySuccessfulResponse_ResetsConnectionLossTimer()
+        {
+            var context = CreateWorker();
+            var start = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start);
+
+            var result = PollResult.Failed(
+                new[]
+                {
+                    Request(
+                        CcuEndpoint.StateAndEvents,
+                        false,
+                        PollFailureReason.Timeout,
+                        new TaskCanceledException("timeout"))
+                },
+                new[]
+                {
+                    Request(
+                        CcuEndpoint.ProfilesInitial,
+                        true,
+                        completedAt: start.AddMinutes(100))
+                });
+            context.Worker.ProcessPollResult(result, TimeSpan.Zero, start.AddMinutes(110));
+
+            context.Worker.ProcessPollResult(
+                FailureResult(),
+                TimeSpan.Zero,
+                start.AddMinutes(279).AddSeconds(59));
+            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Warning), Is.False);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(280));
+
+            var warning = context.Logger.Entries.Single(x => x.Level == LogLevel.Warning);
+            Assert.That(warning.GetProperty("UnavailableDuration"), Is.EqualTo("3h 0m"));
+            Assert.That(
+                context.Logger.Entries.Any(x => x.Message.Contains("CCU connection restored after")),
+                Is.False);
+        }
+
+        [Test]
+        public void ProcessPollResult_ApiResponseSuccessWithProcessingFailure_ResetsConnectionLossTimer()
+        {
+            var context = CreateWorker();
+            var start = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start);
+
+            var processingFailure = PollResult.Failed(new[]
+            {
+                new PollRequestResult
+                {
+                    Endpoint = CcuEndpoint.StateAndEvents,
+                    Success = false,
+                    ApiResponseSuccess = true,
+                    Duration = TimeSpan.FromSeconds(1),
+                    CompletedAt = start.AddMinutes(100),
+                    FailureReason = PollFailureReason.Unexpected,
+                    Exception = new NullReferenceException("processing bug")
+                }
+            });
+            context.Worker.ProcessPollResult(
+                processingFailure,
+                TimeSpan.Zero,
+                start.AddMinutes(110));
+            context.Logger.Entries.Clear();
+
+            context.Worker.ProcessPollResult(
+                FailureResult(),
+                TimeSpan.Zero,
+                start.AddMinutes(279).AddSeconds(59));
+            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Warning), Is.False);
+
+            context.Worker.ProcessPollResult(FailureResult(), TimeSpan.Zero, start.AddMinutes(280));
+
+            var warning = context.Logger.Entries.Single(x => x.Level == LogLevel.Warning);
+            Assert.That(warning.GetProperty("UnavailableDuration"), Is.EqualTo("3h 0m"));
+            Assert.That(
+                context.Logger.Entries.Any(x => x.Message.Contains("CCU connection restored after")),
+                Is.False);
+        }
+
+        [Test]
+        public void ProcessPollResult_SuccessfulResponseAtCycleStart_WarnsWhenThresholdElapsedByCycleEnd()
+        {
+            var context = CreateWorker(options => options.ConnectionLossWarningMinutes = 1);
+            var start = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+            var cycleCompletedAt = start.AddSeconds(65);
+
+            var result = PollResult.Partial(new[]
+            {
+                Request(
+                    CcuEndpoint.StateAndEvents,
+                    true,
+                    completedAt: start),
+                Request(
+                    CcuEndpoint.ControlPoll,
+                    false,
+                    PollFailureReason.Timeout,
+                    new TaskCanceledException("timeout"),
+                    completedAt: cycleCompletedAt)
+            });
+
+            context.Worker.ProcessPollResult(result, TimeSpan.FromSeconds(65), cycleCompletedAt);
+
+            var warning = context.Logger.Entries.Single(x =>
+                x.Level == LogLevel.Warning
+                && x.Message.Contains("CCU connection unavailable for"));
+            Assert.That(warning.GetProperty("UnavailableDuration"), Is.EqualTo("1m 5s"));
+            Assert.That(
+                context.Logger.Entries.Any(x => x.Message.Contains("CCU connection restored after")),
+                Is.False);
         }
 
         private static PollResult SuccessResult(params PollRequestResult[] auxiliaryRequests)
@@ -711,7 +1092,8 @@ namespace CMon.Tests.Services
             CcuEndpoint endpoint,
             bool success,
             PollFailureReason? reason = null,
-            Exception exception = null)
+            Exception exception = null,
+            DateTimeOffset? completedAt = null)
         {
             return new PollRequestResult
             {
@@ -719,6 +1101,7 @@ namespace CMon.Tests.Services
                 Success = success,
                 ApiResponseSuccess = success,
                 Duration = TimeSpan.FromSeconds(1),
+                CompletedAt = completedAt,
                 FailureReason = reason,
                 Exception = exception,
                 HttpStatusCode = success ? HttpStatusCode.OK : null,

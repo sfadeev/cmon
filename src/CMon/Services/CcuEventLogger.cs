@@ -6,7 +6,7 @@ using Microsoft.Extensions.Logging;
 namespace CMon.Services
 {
     /// <summary>
-    /// Logs CCU events at Information level and suppresses duplicates by event ID.
+    /// Logs CCU events at Warning level and suppresses duplicates by event ID.
     /// Deduplication uses a bounded process-local FIFO cache (<see cref="DefaultCapacity"/> IDs).
     /// The cache is not persisted: after an application restart, events still returned by CCU may be logged again.
     /// If more than <see cref="DefaultCapacity"/> distinct unacknowledged event IDs are returned, the oldest IDs are evicted
@@ -96,7 +96,7 @@ namespace CMon.Services
                 Codes.ErrorCodes.TryGetValue(@event.ErrorCode.Value, out errorDescription);
             }
 
-            _logger.LogInformation(
+            _logger.LogWarning(
                 "CCU event {EventId} received: {EventType}, number {EventNumber}, partition {Partition}, partitions {@Partitions}, source {SourceType}, source description {SourceDescription}, source key {SourceKey}, source key name {SourceKeyName}, source phone {SourcePhone}, user {UserName}, error code {ErrorCode}, error description {ErrorDescription}",
                 @event.Id,
                 @event.Type,
