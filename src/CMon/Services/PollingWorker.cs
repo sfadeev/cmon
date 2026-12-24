@@ -293,7 +293,7 @@ namespace CMon.Services
 
                 if (previousState is ConnectionState.Degraded or ConnectionState.Unavailable)
                 {
-                    _logger.LogInformation(
+                    _logger.LogDebug(
                         RecoveryMessageTemplate,
                         previousState.Value.ToString(),
                         ConnectionState.Online.ToString(),
@@ -397,7 +397,7 @@ namespace CMon.Services
                 }
                 else
                 {
-                    _logger.LogInformation(
+                    _logger.LogDebug(
                         exception,
                         TransitionMessageTemplate,
                         previous?.ToString() ?? "Unknown",

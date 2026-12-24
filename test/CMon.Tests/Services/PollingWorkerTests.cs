@@ -128,7 +128,8 @@ namespace CMon.Tests.Services
             Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(30)));
             Assert.That(delay1, Is.EqualTo(TimeSpan.FromSeconds(30)));
 
-            var transition1 = context.Logger.Entries.Last(x => x.Level == LogLevel.Information);
+            var transition1 = context.Logger.Entries.Single(x => x.Message.Contains("availability changed"));
+            Assert.That(transition1.Level, Is.EqualTo(LogLevel.Debug));
             Assert.That(transition1.Message, Does.Contain("availability changed"));
             Assert.That(transition1.GetProperty("PreviousState"), Is.EqualTo("Online"));
             Assert.That(transition1.GetProperty("State"), Is.EqualTo("Degraded"));
@@ -156,8 +157,10 @@ namespace CMon.Tests.Services
             Assert.That(context.Worker.ConsecutiveFailures, Is.EqualTo(3));
             Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(60)));
             Assert.That(delay3, Is.EqualTo(TimeSpan.FromSeconds(60)));
-            Assert.That(context.Logger.Entries.Count(x => x.Level == LogLevel.Information), Is.EqualTo(1));
-            Assert.That(context.Logger.Entries.Last(x => x.Level == LogLevel.Information).GetProperty("State"), Is.EqualTo("Unavailable"));
+            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Information), Is.False);
+            var unavailableTransition = context.Logger.Entries.Single(x => x.Message.Contains("availability changed"));
+            Assert.That(unavailableTransition.Level, Is.EqualTo(LogLevel.Debug));
+            Assert.That(unavailableTransition.GetProperty("State"), Is.EqualTo("Unavailable"));
             Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
 
             context.Logger.Entries.Clear();
@@ -177,12 +180,14 @@ namespace CMon.Tests.Services
             Assert.That(context.Worker.ConsecutiveFullFailures, Is.EqualTo(0));
             Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(30)));
             Assert.That(delay5, Is.EqualTo(TimeSpan.FromSeconds(27)));
-            Assert.That(context.Logger.Entries.Count(x => x.Level == LogLevel.Information), Is.EqualTo(1));
+            Assert.That(context.Logger.Entries.Any(x => x.Level == LogLevel.Information), Is.False);
+            var partialTransition = context.Logger.Entries.Single(x => x.Message.Contains("availability changed"));
+            Assert.That(partialTransition.Level, Is.EqualTo(LogLevel.Debug));
             Assert.That(
-                context.Logger.Entries.Last(x => x.Level == LogLevel.Information).GetProperty("PreviousState"),
+                partialTransition.GetProperty("PreviousState"),
                 Is.EqualTo("Unavailable"));
             Assert.That(
-                context.Logger.Entries.Last(x => x.Level == LogLevel.Information).GetProperty("State"),
+                partialTransition.GetProperty("State"),
                 Is.EqualTo("Degraded"));
             Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
 
@@ -196,7 +201,8 @@ namespace CMon.Tests.Services
             Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(15)));
             Assert.That(delay6, Is.EqualTo(TimeSpan.FromSeconds(10)));
 
-            var recoveryLog = context.Logger.Entries.Single(x => x.Level == LogLevel.Information && x.Message.Contains("restored"));
+            var recoveryLog = context.Logger.Entries.Single(x => x.Message.Contains("availability restored"));
+            Assert.That(recoveryLog.Level, Is.EqualTo(LogLevel.Debug));
             Assert.That(recoveryLog.GetProperty("PreviousState"), Is.EqualTo("Degraded"));
             Assert.That(recoveryLog.GetProperty("State"), Is.EqualTo("Online"));
             Assert.That(recoveryLog.GetProperty("FailureDurationSeconds"), Is.EqualTo(384d));
@@ -674,7 +680,7 @@ namespace CMon.Tests.Services
             Assert.That(context.Worker.ConsecutiveFailures, Is.EqualTo(0));
             Assert.That(context.Worker.CurrentPollInterval, Is.EqualTo(TimeSpan.FromSeconds(15)));
             Assert.That(context.Logger.Entries.Any(x =>
-                x.Level == LogLevel.Information && x.Message.Contains("availability restored")), Is.True);
+                x.Level == LogLevel.Debug && x.Message.Contains("availability restored")), Is.True);
             Assert.That(context.Logger.Entries.Any(x => x.Level >= LogLevel.Warning), Is.False);
 
             var (samples, _) = await MetricsTestHelper.CollectAsync(context.Registry);
