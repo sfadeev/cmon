@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using CMon.Models.Ccu;
 using Microsoft.Extensions.Logging;
+using Newtonsoft.Json.Linq;
 
 namespace CMon.Services
 {
@@ -15,6 +17,8 @@ namespace CMon.Services
     public class CcuEventLogger
     {
         public const int DefaultCapacity = 4096;
+
+        private static readonly ISet<string> EmptyExpectedFields = new HashSet<string>(StringComparer.Ordinal);
 
         private readonly ILogger<CcuEventLogger> _logger;
         private readonly int _capacity;
@@ -82,35 +86,233 @@ namespace CMon.Services
 
         private void LogEvent(Event @event)
         {
-            var source = @event.Source;
+            var fields = new List<LogField>();
+            ISet<string> expectedFields = null;
 
-            string sourceDescription = null;
-            if (source?.Type != null)
+            switch (ParseEventType(@event.Type))
             {
-                Codes.ArmSourceTypes.TryGetValue(source.Type, out sourceDescription);
+                case EventType.InputActive:
+                case EventType.InputPassive:
+                    expectedFields = Expected(nameof(Event.Number), nameof(Event.Partitions));
+                    AddIfNotNull(fields, "EventNumber", "number", @event.Number);
+                    AddIfNotNull(fields, "Partitions", "partitions", @event.Partitions, destructure: true);
+                    break;
+
+                case EventType.Arm:
+                case EventType.Disarm:
+                case EventType.Protect:
+                    expectedFields = Expected(nameof(Event.Partition), nameof(Event.Source));
+                    AddIfNotNull(fields, "Partition", "partition", @event.Partition);
+                    AddSourceFields(fields, @event.Source);
+                    break;
+
+                case EventType.ProfileApplied:
+                    expectedFields = Expected(nameof(Event.Number));
+                    AddIfNotNull(fields, "EventNumber", "number", @event.Number);
+                    break;
+
+                case EventType.ExtRuntimeError:
+                    expectedFields = Expected(nameof(Event.ErrorCode));
+                    AddErrorFields(fields, @event.ErrorCode);
+                    break;
+
+                // These events only have ID and Type according to the CCU JSON API.
+                case EventType.PowerRecovery:
+                case EventType.PowerFault:
+                case EventType.BatteryLow1:
+                case EventType.BatteryLow2:
+                case EventType.BalanceLow:
+                case EventType.TempLow:
+                case EventType.TempNormal:
+                case EventType.TempHigh:
+                case EventType.CaseOpen:
+                case EventType.Test:
+                case EventType.Info:
+                case EventType.DeviceOn:
+                case EventType.DeviceRestart:
+                case EventType.FirmwareUpgrade:
+                case EventType.NewGateRecords:
+                    expectedFields = EmptyExpectedFields;
+                    break;
+
+                default:
+                    // Unknown event type (or an enum value added without a dedicated mapping):
+                    // log every non-null modeled field so new events are not silently dropped.
+                    AddUnexpectedFields(fields, @event, null);
+                    break;
             }
 
-            string errorDescription = null;
-            if (@event.ErrorCode.HasValue)
+            if (expectedFields != null)
             {
-                Codes.ErrorCodes.TryGetValue(@event.ErrorCode.Value, out errorDescription);
+                // A known event type may still carry unexpected non-null fields from a newer firmware.
+                AddUnexpectedFields(fields, @event, expectedFields);
             }
 
-            _logger.LogWarning(
-                "CCU event {EventId} received: {EventType}, number {EventNumber}, partition {Partition}, partitions {@Partitions}, source {SourceType}, source description {SourceDescription}, source key {SourceKey}, source key name {SourceKeyName}, source phone {SourcePhone}, user {UserName}, error code {ErrorCode}, error description {ErrorDescription}",
+            AddAdditionalData(fields, "AdditionalData", "additional data", @event.AdditionalData);
+
+            WriteLog(@event, fields);
+        }
+
+        private static EventType? ParseEventType(string type)
+        {
+            if (string.IsNullOrWhiteSpace(type))
+            {
+                return null;
+            }
+
+            if (!Enum.TryParse<EventType>(type, ignoreCase: false, out var eventType))
+            {
+                return null;
+            }
+
+            return Enum.IsDefined(typeof(EventType), eventType) ? eventType : (EventType?)null;
+        }
+
+        private static ISet<string> Expected(params string[] names)
+        {
+            return new HashSet<string>(names, StringComparer.Ordinal);
+        }
+
+        private static void AddUnexpectedFields(List<LogField> fields, Event @event, ISet<string> expectedFields)
+        {
+            if (IsUnexpected(expectedFields, nameof(Event.Number)))
+            {
+                AddIfNotNull(fields, "EventNumber", "number", @event.Number);
+            }
+
+            if (IsUnexpected(expectedFields, nameof(Event.Partitions)))
+            {
+                AddIfNotNull(fields, "Partitions", "partitions", @event.Partitions, destructure: true);
+            }
+
+            if (IsUnexpected(expectedFields, nameof(Event.Partition)))
+            {
+                AddIfNotNull(fields, "Partition", "partition", @event.Partition);
+            }
+
+            if (IsUnexpected(expectedFields, nameof(Event.Source)))
+            {
+                AddSourceFields(fields, @event.Source);
+            }
+
+            if (IsUnexpected(expectedFields, nameof(Event.ErrorCode)))
+            {
+                AddErrorFields(fields, @event.ErrorCode);
+            }
+        }
+
+        private static bool IsUnexpected(ISet<string> expectedFields, string fieldName)
+        {
+            return expectedFields == null || !expectedFields.Contains(fieldName);
+        }
+
+        private static void AddSourceFields(List<LogField> fields, ArmSource source)
+        {
+            if (source == null)
+            {
+                return;
+            }
+
+            AddIfNotNull(fields, "SourceType", "source", source.Type);
+
+            if (source.Type != null && Codes.ArmSourceTypes.TryGetValue(source.Type, out var sourceDescription))
+            {
+                AddIfNotNull(fields, "SourceDescription", "source description", sourceDescription);
+            }
+
+            AddIfNotNull(fields, "SourceKey", "source key", source.Key);
+            AddIfNotNull(fields, "SourceKeyName", "source key name", source.KeyName);
+            AddIfNotNull(fields, "SourcePhone", "source phone", source.Phone);
+            AddIfNotNull(fields, "UserName", "user", source.UserName);
+
+            AddAdditionalData(fields, "SourceAdditionalData", "source additional data", source.AdditionalData);
+        }
+
+        private static void AddErrorFields(List<LogField> fields, int? errorCode)
+        {
+            if (!errorCode.HasValue)
+            {
+                return;
+            }
+
+            fields.Add(new LogField("ErrorCode", "error code", errorCode.Value));
+
+            if (Codes.ErrorCodes.TryGetValue(errorCode.Value, out var errorDescription))
+            {
+                fields.Add(new LogField("ErrorDescription", "error description", errorDescription));
+            }
+        }
+
+        private static void AddAdditionalData(
+            List<LogField> fields,
+            string name,
+            string label,
+            IDictionary<string, JToken> additionalData)
+        {
+            if (additionalData == null || additionalData.Count == 0)
+            {
+                return;
+            }
+
+            fields.Add(new LogField(name, label, additionalData, destructure: true));
+        }
+
+        private static void AddIfNotNull(
+            List<LogField> fields,
+            string name,
+            string label,
+            object value,
+            bool destructure = false)
+        {
+            if (value == null)
+            {
+                return;
+            }
+
+            fields.Add(new LogField(name, label, value, destructure));
+        }
+
+        private void WriteLog(Event @event, IReadOnlyList<LogField> fields)
+        {
+            var template = new StringBuilder("CCU event {EventId} received: {EventType}");
+            var args = new List<object>(fields.Count + 2)
+            {
                 @event.Id,
-                @event.Type,
-                @event.Number,
-                @event.Partition,
-                @event.Partitions,
-                source?.Type,
-                sourceDescription,
-                source?.Key,
-                source?.KeyName,
-                source?.Phone,
-                @event.UserName,
-                @event.ErrorCode,
-                errorDescription);
+                @event.Type
+            };
+
+            foreach (var field in fields)
+            {
+                template.Append(", ").Append(field.Label).Append(" {");
+                if (field.Destructure)
+                {
+                    template.Append('@');
+                }
+
+                template.Append(field.Name).Append('}');
+                args.Add(field.Value);
+            }
+
+            _logger.LogWarning(template.ToString(), args.ToArray());
+        }
+
+        private sealed class LogField
+        {
+            public LogField(string name, string label, object value, bool destructure = false)
+            {
+                Name = name;
+                Label = label;
+                Value = value;
+                Destructure = destructure;
+            }
+
+            public string Name { get; }
+
+            public string Label { get; }
+
+            public object Value { get; }
+
+            public bool Destructure { get; }
         }
     }
 }

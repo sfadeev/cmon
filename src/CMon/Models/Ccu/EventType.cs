@@ -105,6 +105,11 @@ namespace CMon.Models.Ccu
 		/// <summary>
 		/// Ошибка выполнения программы EXT.
 		/// </summary>
-		ExtRuntimeError
+		ExtRuntimeError,
+
+		/// <summary>
+		/// Новые записи в журнале управления шлагбаумом.
+		/// </summary>
+		NewGateRecords
 	}
 }

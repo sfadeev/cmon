@@ -1,3 +1,7 @@
+using System.Collections.Generic;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
 namespace CMon.Models.Ccu
 {
 	public class Event
@@ -19,12 +23,14 @@ namespace CMon.Models.Ccu
 		
 		public ArmSource Source { get; set; }
 
-		// Дополнительные параметры для источников изменения режима охраны uGuardNet и Shell
-
-		public string UserName { get; set; }
-
 		// Дополнительный параметр для события ExtRuntimeError
 
 		public int? ErrorCode { get; set; }
+
+		/// <summary>
+		/// Поля, неизвестные текущей версии модели. Сохраняются, чтобы не терять данные новых прошивок.
+		/// </summary>
+		[JsonExtensionData]
+		public IDictionary<string, JToken> AdditionalData { get; set; }
 	}
 }

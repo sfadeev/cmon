@@ -1,3 +1,7 @@
+using System.Collections.Generic;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
 namespace CMon.Models.Ccu
 {
 	/// <summary>
@@ -22,5 +26,15 @@ namespace CMon.Models.Ccu
 		// Дополнительные параметры для источников изменения режима охраны DTMF, SMS, CSD, Call
 
 		public string Phone { get; set; }
+
+		// Дополнительный параметр для источников изменения режима охраны uGuardNet и Shell
+
+		public string UserName { get; set; }
+
+		/// <summary>
+		/// Поля, неизвестные текущей версии модели. Сохраняются, чтобы не терять данные новых прошивок.
+		/// </summary>
+		[JsonExtensionData]
+		public IDictionary<string, JToken> AdditionalData { get; set; }
 	}
 }

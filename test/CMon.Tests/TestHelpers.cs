@@ -93,13 +93,26 @@ namespace CMon.Tests
         {
             foreach (var property in Properties)
             {
-                if (property.Key == name)
+                if (property.Key == name || property.Key == "@" + name)
                 {
                     return property.Value;
                 }
             }
 
             return null;
+        }
+
+        public bool HasProperty(string name)
+        {
+            foreach (var property in Properties)
+            {
+                if (property.Key == name || property.Key == "@" + name)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
     }
 
